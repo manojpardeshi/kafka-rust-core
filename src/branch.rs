@@ -68,8 +68,8 @@ fn floor_cutoff(at: SystemTime) -> io::Result<SystemTime> {
     Ok(at - Duration::from_nanos(u64::from(remainder)))
 }
 
-/// Create one writable child cluster. Return each selected topic's exclusive
-/// fork offset in the caller's order, after the entire fork commits.
+/// Fork selected single-partition topics, returning their exclusive offsets in
+/// caller order. Multi-partition selection requires `create_branch_partitions`.
 pub fn create_branch_topics(
     url: &str,
     name: &str,
@@ -77,6 +77,44 @@ pub fn create_branch_topics(
     topics: &[&str],
     at: Option<SystemTime>,
 ) -> io::Result<Vec<(String, i64)>> {
+    let partitions = fork(url, name, parent, topics, at, true)?;
+    Ok(partitions
+        .into_iter()
+        .map(|(topic, _, end)| (topic, end))
+        .collect())
+}
+
+/// Fork every partition of the selected topics at one instant, or at their
+/// locked heads. Results follow the requested topic order, then partition index.
+pub fn create_branch_partitions(
+    url: &str,
+    name: &str,
+    parent: &str,
+    topics: &[&str],
+    at: Option<SystemTime>,
+) -> io::Result<Vec<(String, i32, i64)>> {
+    fork(url, name, parent, topics, at, false)
+}
+
+struct RootTopic {
+    id: Uuid,
+    partitions: Vec<RootPartition>,
+}
+
+struct RootPartition {
+    id: Uuid,
+    index: i32,
+    end: i64,
+}
+
+fn fork(
+    url: &str,
+    name: &str,
+    parent: &str,
+    topics: &[&str],
+    at: Option<SystemTime>,
+    single_partition_only: bool,
+) -> io::Result<Vec<(String, i32, i64)>> {
     if parent != ROOT {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -119,8 +157,7 @@ pub fn create_branch_topics(
     }
     let cluster = tx
         .query_opt(
-            "SELECT version, to_regclass('kafka_diskless.branch_topics') IS NOT NULL,
-                 to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL
+            "SELECT version, to_regclass('kafka_diskless.root_partitions') IS NOT NULL
          FROM kafka_diskless.cluster WHERE singleton",
             &[],
         )
@@ -130,7 +167,7 @@ pub fn create_branch_topics(
         return Err(io::Error::other("unsupported diskless catalog version"));
     }
     // Upgrade a v1 catalog even when its broker is offline.
-    if !cluster.get::<_, bool>(1) || (at.is_some() && !cluster.get::<_, bool>(2)) {
+    if !cluster.get::<_, bool>(1) {
         // Release the catalog probe's relation locks before taking the DDL lock.
         tx.commit().map_err(database_error)?;
         tx = client.transaction().map_err(database_error)?;
@@ -139,36 +176,14 @@ pub fn create_branch_topics(
         crate::catalog_db::recover_root_history(&mut client)?;
         tx = client.transaction().map_err(database_error)?;
     }
-    // Lock every selected partition before reading its history. UUIDs are
-    // immutable and give overlapping forks a consistent lock order.
-    let rows = tx
-        .query(
-            "SELECT name, id, next_offset FROM kafka_diskless.topics
-             WHERE name = ANY($1) ORDER BY id FOR UPDATE",
-            &[&topics],
-        )
-        .map_err(database_error)?;
-    if rows.len() != topics.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "unknown root topic",
-        ));
-    }
-    let roots: HashMap<String, (Uuid, i64)> = rows
-        .into_iter()
-        .map(|row| (row.get(0), (row.get(1), row.get(2))))
-        .collect();
+    let mut roots = lock_partitions(&mut tx, topics, single_partition_only)?;
     if let Some(instant) = at {
         check_cutoff(&mut tx, instant)?;
-    }
-    let mut offsets = Vec::with_capacity(topics.len());
-    for &topic in topics {
-        let (id, head) = roots[topic];
-        let offset = match at {
-            Some(instant) => historical_offset(&mut tx, id, head, instant)?,
-            None => head,
-        };
-        offsets.push((topic.to_owned(), offset));
+        for root in roots.values_mut() {
+            for partition in &mut root.partitions {
+                partition.end = historical_offset(&mut tx, partition.id, partition.end, instant)?;
+            }
+        }
     }
     let cluster_id = Uuid::new_v4();
     let created = tx
@@ -184,17 +199,88 @@ pub fn create_branch_topics(
             "branch already exists",
         ));
     }
-    for (topic, offset) in &offsets {
+    let mut offsets = Vec::new();
+    for &name in topics {
+        let root = &roots[name];
+        let child_topic = Uuid::new_v4();
         tx.execute(
-            "INSERT INTO kafka_diskless.branch_topics
-             (cluster_id, topic_id, parent_topic_id, fork_offset, next_offset)
-             VALUES ($1, $2, $3, $4, $4)",
-            &[&cluster_id, &Uuid::new_v4(), &roots[topic].0, offset],
+            "INSERT INTO kafka_diskless.branch_topics (cluster_id, topic_id, parent_topic_id)
+             VALUES ($1, $2, $3)",
+            &[&cluster_id, &child_topic, &root.id],
         )
         .map_err(database_error)?;
+        for partition in &root.partitions {
+            tx.execute(
+                "INSERT INTO kafka_diskless.branch_partitions
+                 (id, topic_id, parent_partition_id, partition_index, fork_offset, next_offset)
+                 VALUES ($1, $2, $3, $4, $5, $5)",
+                &[
+                    &Uuid::new_v4(),
+                    &child_topic,
+                    &partition.id,
+                    &partition.index,
+                    &partition.end,
+                ],
+            )
+            .map_err(database_error)?;
+            offsets.push((name.to_owned(), partition.index, partition.end));
+        }
     }
     tx.commit().map_err(database_error)?;
     Ok(offsets)
+}
+
+fn lock_partitions(
+    tx: &mut Transaction<'_>,
+    topics: &[&str],
+    single_partition_only: bool,
+) -> io::Result<HashMap<String, RootTopic>> {
+    // Lock every selected partition before reading its history. UUIDs are
+    // immutable and give overlapping forks a consistent lock order.
+    let rows = tx
+        .query(
+            "SELECT t.name, t.id, p.id, p.partition_index, p.next_offset
+             FROM kafka_diskless.topics t JOIN kafka_diskless.root_partitions p ON p.topic_id = t.id
+             WHERE t.name = ANY($1) ORDER BY p.id FOR UPDATE OF p",
+            &[&topics],
+        )
+        .map_err(database_error)?;
+    let mut roots: HashMap<String, RootTopic> = HashMap::new();
+    for row in rows {
+        let topic = roots.entry(row.get(0)).or_insert_with(|| RootTopic {
+            id: row.get(1),
+            partitions: Vec::new(),
+        });
+        topic.partitions.push(RootPartition {
+            id: row.get(2),
+            index: row.get(3),
+            end: row.get(4),
+        });
+    }
+    if roots.len() != topics.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown root topic or missing partitions",
+        ));
+    }
+    for topic in roots.values_mut() {
+        topic.partitions.sort_unstable_by_key(|p| p.index);
+        for (expected, partition) in topic.partitions.iter().enumerate() {
+            if partition.index as usize != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing root partition",
+                ));
+            }
+        }
+        if single_partition_only && topic.partitions.len() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "use create_branch_partitions for multi-partition topics",
+            ));
+        }
+    }
+    Ok(roots)
 }
 
 fn check_cutoff(tx: &mut Transaction<'_>, at: SystemTime) -> io::Result<()> {
@@ -229,8 +315,8 @@ fn historical_offset(
     )
     .map_err(database_error)?;
     let integrity = tx.query_one(
-        "SELECT EXISTS (SELECT FROM kafka_diskless.root_checkpoints WHERE topic_id = $1 AND clock_regressed),
-                (SELECT max(end_offset) FROM kafka_diskless.root_checkpoints WHERE topic_id = $1)",
+        "SELECT EXISTS (SELECT FROM kafka_diskless.root_checkpoints WHERE partition_id = $1 AND clock_regressed),
+                (SELECT max(end_offset) FROM kafka_diskless.root_checkpoints WHERE partition_id = $1)",
         &[&id],
     ).map_err(database_error)?;
     if integrity.get::<_, bool>(0) || integrity.get::<_, Option<i64>>(1) != Some(head) {
@@ -242,13 +328,13 @@ fn historical_offset(
     tx.query_opt(
         "WITH retained AS (
              SELECT committed_at FROM kafka_diskless.root_checkpoints
-              WHERE topic_id = $1 AND committed_at IS NOT NULL
+              WHERE partition_id = $1 AND committed_at IS NOT NULL
                 AND end_offset >= (SELECT max(end_offset) FROM kafka_diskless.root_checkpoints
-                                    WHERE topic_id = $1 AND starts_history)
+                                    WHERE partition_id = $1 AND starts_history)
               ORDER BY end_offset LIMIT 1
          )
          SELECT end_offset FROM kafka_diskless.root_checkpoints
-          WHERE topic_id = $1 AND committed_at BETWEEN (SELECT committed_at FROM retained) AND $2
+          WHERE partition_id = $1 AND committed_at BETWEEN (SELECT committed_at FROM retained) AND $2
           ORDER BY committed_at DESC, end_offset DESC LIMIT 1",
         &[&id, &at],
     )

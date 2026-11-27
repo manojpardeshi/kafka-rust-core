@@ -64,16 +64,16 @@ trace() {
 cargo build --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --locked --bins
 start prod "$parent_endpoint" original
 trace >"$work/initial"
-if [[ ${1:-} == --at || ${1:-} == --multi ]]; then
+if [[ ${1:-} == --at || ${1:-} == --multi || ${1:-} == --partitions ]]; then
   phase=pit
   writers=$parent_endpoint
   proof=(python3 "$here/pit-proof.py")
-  if [[ $1 == --multi ]]; then
-    phase=multi
+  if [[ $1 == --multi || $1 == --partitions ]]; then
+    phase=${1#--}
     second_endpoint=127.0.0.1:$((base + 2))
     start prod "$second_endpoint" second
     writers="$parent_endpoint,$second_endpoint"
-    proof+=(--multi)
+    proof+=("$1")
   fi
   "$here/run.sh" "$phase-write" "$writers" "$topic" "$checkpoint" >"$work/producer.log" 2>&1 &
   writer=$!

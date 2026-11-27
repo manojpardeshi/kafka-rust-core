@@ -76,3 +76,5 @@ jobs:
         run: tests/interop/writable-branch.sh --at
       - name: Verify a shared cutoff across active topics and an empty partition
         run: tests/interop/writable-branch.sh --multi
+      - name: Verify per-partition cuts under concurrent writes to the same topic
+        run: tests/interop/writable-branch.sh --partitions

@@ -123,8 +123,13 @@ final class PitInterop {
     }
 
     static ProducerRecord<String, byte[]> record(TopicPartition partition, long offset, String branch) {
+        return record(partition, offset, branch, 0);
+    }
+
+    static ProducerRecord<String, byte[]> record(TopicPartition partition, long offset, String branch,
+                                                 long timestampDelta) {
         // Kafka CreateTime alternates between two past dates, independent of append order and fork time.
-        long timestamp = 1_700_000_000_000L - (offset % 2) * TimeUnit.DAYS.toMillis(1);
+        long timestamp = 1_700_000_000_000L - (offset % 2) * TimeUnit.DAYS.toMillis(1) + timestampDelta;
         return new ProducerRecord<>(partition.topic(), partition.partition(), timestamp, "κ-" + branch + "-" + offset,
                 ("order-" + branch + "-" + offset).getBytes(StandardCharsets.UTF_8),
                 List.of(new RecordHeader("tag", branch.getBytes(StandardCharsets.UTF_8)),

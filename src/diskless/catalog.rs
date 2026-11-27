@@ -5,13 +5,12 @@ use std::sync::{Mutex, MutexGuard};
 use kafka_protocol::error::ResponseError;
 use kafka_rust_core::branch::ROOT;
 use kafka_rust_core::catalog_db::{
-    config, connect, database_error, prepare_schema, recover_root_history, seal_root,
+    config, connect, database_error, prepare_schema, recover_root_history, seal_roots,
 };
-use postgres::types::ToSql;
 use postgres::{Client, Config, GenericClient, Transaction};
 use uuid::Uuid;
 
-use crate::broker::{Topic, valid_name};
+use crate::broker::{MAX_PARTITIONS, Topic, valid_name};
 
 const STORAGE_ERROR: i16 = ResponseError::KafkaStorageError.code();
 const UNKNOWN_PARTITION: i16 = ResponseError::UnknownTopicOrPartition.code();
@@ -49,7 +48,13 @@ struct Child {
 #[derive(PartialEq, Eq)]
 struct ChildTopic {
     id: Uuid,
-    parent_topic_id: Uuid,
+    partitions: Vec<ChildPartition>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ChildPartition {
+    id: Uuid,
+    parent_id: Uuid,
     fork_offset: i64,
 }
 
@@ -57,11 +62,13 @@ impl Child {
     fn load(client: &mut impl GenericClient, name: &str) -> io::Result<Self> {
         let rows = client
             .query(
-                "SELECT b.cluster_id, bt.topic_id, t.name, bt.parent_topic_id, bt.fork_offset
+                "SELECT b.cluster_id, bt.topic_id, t.name, p.partition_index,
+                        p.id, p.parent_partition_id, p.fork_offset
                  FROM kafka_diskless.branches b
                  JOIN kafka_diskless.branch_topics bt ON bt.cluster_id = b.cluster_id
                  JOIN kafka_diskless.topics t ON t.id = bt.parent_topic_id
-                 WHERE b.name = $1",
+                 JOIN kafka_diskless.branch_partitions p ON p.topic_id = bt.topic_id
+                 WHERE b.name = $1 ORDER BY t.name, p.partition_index",
                 &[&name],
             )
             .map_err(database_error)?;
@@ -69,22 +76,28 @@ impl Child {
             .first()
             .map(|row| row.get(0))
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown diskless branch"))?;
+        let mut topics = BTreeMap::new();
+        for row in rows {
+            let topic = topics.entry(row.get(2)).or_insert_with(|| ChildTopic {
+                id: row.get(1),
+                partitions: Vec::new(),
+            });
+            if row.get::<_, i32>(3) != topic.partitions.len() as i32 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete branch partition list",
+                ));
+            }
+            topic.partitions.push(ChildPartition {
+                id: row.get(4),
+                parent_id: row.get(5),
+                fork_offset: row.get(6),
+            });
+        }
         Ok(Self {
             name: name.to_owned(),
             cluster_id,
-            topics: rows
-                .into_iter()
-                .map(|row| {
-                    (
-                        row.get(2),
-                        ChildTopic {
-                            id: row.get(1),
-                            parent_topic_id: row.get(3),
-                            fork_offset: row.get(4),
-                        },
-                    )
-                })
-                .collect(),
+            topics,
         })
     }
 }
@@ -92,16 +105,14 @@ impl Child {
 struct Head<'a> {
     id: Uuid,
     end: i64,
-    child_topic: Option<&'a ChildTopic>,
+    child_partition: Option<&'a ChildPartition>,
 }
 
 impl Head<'_> {
-    // Each child topic has its own immutable parent prefix and local suffix.
+    // Each child partition has its own immutable parent prefix and local suffix.
     fn source_at(&self, offset: i64) -> (&'static str, Uuid, i64) {
-        match self.child_topic {
-            Some(topic) if offset < topic.fork_offset => {
-                (ROOT_BATCHES, topic.parent_topic_id, topic.fork_offset)
-            }
+        match self.child_partition {
+            Some(p) if offset < p.fork_offset => (ROOT_BATCHES, p.parent_id, p.fork_offset),
             Some(_) => (CHILD_BATCHES, self.id, self.end),
             None => (ROOT_BATCHES, self.id, self.end),
         }
@@ -124,8 +135,8 @@ fn storage_error(err: postgres::Error) -> i16 {
 
 // Publication is already durable when this runs. Preserve its acknowledgement
 // if timestamp sealing loses its connection; the pending xid is recoverable.
-fn seal_committed_root(client: &mut Client, topic: Uuid) {
-    if let Err(err) = seal_root(client, topic) {
+fn seal_committed_roots(client: &mut Client, partitions: &[Uuid]) {
+    if let Err(err) = seal_roots(client, partitions) {
         eprintln!(
             "diskless checkpoint sealing deferred: {}",
             database_error(err)
@@ -212,14 +223,16 @@ impl Catalog {
                 .map(|(name, topic)| Topic {
                     name: name.clone(),
                     id: topic.id,
-                    partitions: 1,
+                    partitions: topic.partitions.len() as i32,
                 })
                 .collect());
         }
         Ok(self
             .connection()?
             .query(
-                "SELECT name, id FROM kafka_diskless.topics ORDER BY name",
+                "SELECT t.name, t.id, count(*)::integer FROM kafka_diskless.topics t
+                 JOIN kafka_diskless.root_partitions p ON p.topic_id = t.id
+                 GROUP BY t.id ORDER BY t.name",
                 &[],
             )
             .map_err(storage_error)?
@@ -227,14 +240,18 @@ impl Catalog {
             .map(|row| Topic {
                 name: row.get(0),
                 id: row.get(1),
-                partitions: 1,
+                partitions: row.get(2),
             })
             .collect())
     }
 
-    pub fn create(&self, name: &str, validate_only: bool) -> Result<Topic, i16> {
+    pub fn create(&self, name: &str, partitions: i32, validate_only: bool) -> Result<Topic, i16> {
         if !valid_name(name) {
             return Err(ResponseError::InvalidTopicException.code());
+        }
+        let partitions = if partitions == -1 { 1 } else { partitions };
+        if !(1..=MAX_PARTITIONS).contains(&partitions) {
+            return Err(ResponseError::InvalidPartitions.code());
         }
         if let Some(child) = &self.child {
             return Err(if child.topics.contains_key(name) {
@@ -246,35 +263,44 @@ impl Catalog {
         let topic = Topic {
             name: name.to_owned(),
             id: Uuid::new_v4(),
-            partitions: 1,
+            partitions,
         };
         let mut client = self.connection()?;
-        let exists = if validate_only {
-            client
+        if validate_only {
+            let exists = client
                 .query_opt(
                     "SELECT 1 FROM kafka_diskless.topics WHERE name = $1",
                     &[&name],
                 )
-                .map_err(storage_error)?
-                .is_some()
-        } else {
-            client
-                .execute(
-                    "INSERT INTO kafka_diskless.topics (id, name) VALUES ($1, $2)
+                .map_err(storage_error)?;
+            return if exists.is_some() {
+                Err(ResponseError::TopicAlreadyExists.code())
+            } else {
+                Ok(topic)
+            };
+        }
+        let mut tx = client.transaction().map_err(storage_error)?;
+        let created = tx
+            .execute(
+                "INSERT INTO kafka_diskless.topics (id, name) VALUES ($1, $2)
                  ON CONFLICT (name) DO NOTHING",
-                    &[&topic.id, &name],
-                )
-                .map_err(storage_error)?
-                == 0
-        };
-        if !validate_only && !exists {
-            seal_committed_root(&mut client, topic.id);
+                &[&topic.id, &name],
+            )
+            .map_err(storage_error)?;
+        if created == 0 {
+            return Err(ResponseError::TopicAlreadyExists.code());
         }
-        if exists {
-            Err(ResponseError::TopicAlreadyExists.code())
-        } else {
-            Ok(topic)
-        }
+        let ids: Vec<_> = (0..partitions).map(|_| Uuid::new_v4()).collect();
+        tx.execute(
+            "INSERT INTO kafka_diskless.root_partitions (id, topic_id, partition_index)
+             SELECT id, $1, (ordinality - 1)::integer
+             FROM unnest($2::uuid[]) WITH ORDINALITY AS p(id, ordinality)",
+            &[&topic.id, &ids],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        seal_committed_roots(&mut client, &ids);
+        Ok(topic)
     }
 
     pub fn init_producer(&self) -> Result<(i64, i16), i16> {
@@ -299,32 +325,40 @@ impl Catalog {
         &self,
         client: &mut impl GenericClient,
         name: &str,
+        partition: i32,
         lock: bool,
     ) -> Result<Head<'_>, i16> {
-        let child_topic = self
-            .child
-            .as_ref()
-            .map(|child| child.topics.get(name).ok_or(UNKNOWN_PARTITION))
-            .transpose()?;
-        let (query, key): (&str, &(dyn ToSql + Sync)) = match child_topic {
-            Some(topic) => (
-                "SELECT topic_id, next_offset FROM kafka_diskless.branch_topics WHERE topic_id = $1",
-                &topic.id,
-            ),
-            None => (
-                "SELECT id, next_offset FROM kafka_diskless.topics WHERE name = $1",
-                &name,
-            ),
+        let suffix = if lock { " FOR UPDATE OF p" } else { "" };
+        let (row, child_partition) = if let Some(child) = &self.child {
+            let p = child
+                .topics
+                .get(name)
+                .and_then(|topic| topic.partitions.get(partition as usize))
+                .ok_or(UNKNOWN_PARTITION)?;
+            let row = client.query_opt(
+                &format!(
+                    "SELECT p.id, p.next_offset FROM kafka_diskless.branch_partitions p
+                     WHERE p.id = $1{suffix}"
+                ),
+                &[&p.id],
+            );
+            (row, Some(p))
+        } else {
+            let row = client.query_opt(
+                &format!(
+                    "SELECT p.id, p.next_offset FROM kafka_diskless.root_partitions p
+                     JOIN kafka_diskless.topics t ON t.id = p.topic_id
+                     WHERE t.name = $1 AND p.partition_index = $2{suffix}"
+                ),
+                &[&name, &partition],
+            );
+            (row, None)
         };
-        let suffix = if lock { " FOR UPDATE" } else { "" };
-        let row = client
-            .query_opt(&format!("{query}{suffix}"), &[key])
-            .map_err(storage_error)?
-            .ok_or(UNKNOWN_PARTITION)?;
+        let row = row.map_err(storage_error)?.ok_or(UNKNOWN_PARTITION)?;
         Ok(Head {
             id: row.get(0),
             end: row.get(1),
-            child_topic,
+            child_partition,
         })
     }
 
@@ -336,20 +370,20 @@ impl Catalog {
         }
     }
 
-    pub fn publish(&self, name: &str, batch: &BatchRef) -> Result<i64, i16> {
+    pub fn publish(&self, name: &str, partition: i32, batch: &BatchRef) -> Result<i64, i16> {
         if batch.count <= 0 || batch.size <= 0 || batch.key.is_empty() {
             return Err(ResponseError::InvalidRecord.code());
         }
         let mut client = self.connection()?;
         let mut tx = client.transaction().map_err(storage_error)?;
-        let Head { id, end: base, .. } = self.head(&mut tx, name, true)?;
+        let Head { id, end: base, .. } = self.head(&mut tx, name, partition, true)?;
         let producer = match batch.producer_id {
             -1 if batch.epoch == -1 && batch.sequence == -1 => None,
             0.. if batch.epoch >= 0 && batch.sequence >= 0 => {
                 if let Some(previous) = self.previous_offset(&mut tx, id, batch)? {
                     tx.commit().map_err(storage_error)?;
                     if self.child.is_none() {
-                        seal_committed_root(&mut client, id);
+                        seal_committed_roots(&mut client, &[id]);
                     }
                     return Ok(previous);
                 }
@@ -363,7 +397,7 @@ impl Catalog {
         tx.execute(
             &format!(
                 "INSERT INTO {}
-                (topic_id, base_offset, record_count, object_key, digest, size_bytes,
+                (partition_id, base_offset, record_count, object_key, digest, size_bytes,
                  producer_id, producer_epoch, base_sequence)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
                 self.batch_table()
@@ -383,27 +417,35 @@ impl Catalog {
         .map_err(storage_error)?;
         tx.execute(
             if self.child.is_some() {
-                "UPDATE kafka_diskless.branch_topics SET next_offset = $2 WHERE topic_id = $1"
+                "UPDATE kafka_diskless.branch_partitions SET next_offset = $2 WHERE id = $1"
             } else {
-                "UPDATE kafka_diskless.topics SET next_offset = $2 WHERE id = $1"
+                "UPDATE kafka_diskless.root_partitions SET next_offset = $2 WHERE id = $1"
             },
             &[&id, &end],
         )
         .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
         if self.child.is_none() {
-            seal_committed_root(&mut client, id);
+            seal_committed_roots(&mut client, &[id]);
         }
         Ok(base)
     }
 
-    pub fn end(&self, name: &str) -> Result<i64, i16> {
-        Ok(self.head(&mut *self.connection()?, name, false)?.end)
+    pub fn end(&self, name: &str, partition: i32) -> Result<i64, i16> {
+        Ok(self
+            .head(&mut *self.connection()?, name, partition, false)?
+            .end)
     }
 
-    pub fn refs(&self, name: &str, from: i64, max_bytes: usize) -> Result<(i64, Vec<Stored>), i16> {
+    pub fn refs(
+        &self,
+        name: &str,
+        partition: i32,
+        from: i64,
+        max_bytes: usize,
+    ) -> Result<(i64, Vec<Stored>), i16> {
         let mut client = self.connection()?;
-        let head = self.head(&mut *client, name, false)?;
+        let head = self.head(&mut *client, name, partition, false)?;
         let end = head.end;
         if !(0..=end).contains(&from) {
             return Err(ResponseError::OffsetOutOfRange.code());
@@ -418,7 +460,7 @@ impl Catalog {
             .query_opt(
                 &format!(
                     "SELECT base_offset FROM {table}
-                     WHERE topic_id = $1 AND base_offset <= $2 ORDER BY base_offset DESC LIMIT 1"
+                     WHERE partition_id = $1 AND base_offset <= $2 ORDER BY base_offset DESC LIMIT 1"
                 ),
                 &[&source, &from],
             )
@@ -432,7 +474,7 @@ impl Catalog {
                 .query(
                     &format!(
                         "SELECT base_offset, record_count, object_key, digest, size_bytes
-                         FROM {table} WHERE topic_id = $1 AND base_offset >= $2
+                         FROM {table} WHERE partition_id = $1 AND base_offset >= $2
                          AND base_offset < $3 ORDER BY base_offset LIMIT 64"
                     ),
                     &[&source, &base, &limit],
@@ -473,7 +515,7 @@ impl Catalog {
     fn previous_offset(
         &self,
         tx: &mut Transaction<'_>,
-        topic: Uuid,
+        partition: Uuid,
         batch: &BatchRef,
     ) -> Result<Option<i64>, i16> {
         let producer = if let Some(child) = &self.child {
@@ -498,11 +540,11 @@ impl Catalog {
             .query(
                 &format!(
                     "SELECT base_sequence, record_count, digest, base_offset FROM {}
-                     WHERE topic_id = $1 AND producer_id = $2 AND producer_epoch = $3
+                     WHERE partition_id = $1 AND producer_id = $2 AND producer_epoch = $3
                      ORDER BY base_offset DESC LIMIT 5",
                     self.batch_table()
                 ),
-                &[&topic, &batch.producer_id, &batch.epoch],
+                &[&partition, &batch.producer_id, &batch.epoch],
             )
             .map_err(storage_error)?;
         let expected = history.first().map_or(0, |row| {
@@ -529,10 +571,29 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kafka_rust_core::branch::{create_branch, create_branch_at, create_branch_topics};
+    use kafka_rust_core::branch::{create_branch, create_branch_at, create_branch_partitions};
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, SystemTime};
+
+    fn partition_id(db: &Catalog, topic: Uuid, partition: i32) -> Uuid {
+        let table = if db.child.is_some() {
+            "branch_partitions"
+        } else {
+            "root_partitions"
+        };
+        db.connection()
+            .unwrap()
+            .query_one(
+                &format!(
+                    "SELECT id FROM kafka_diskless.{table}
+                          WHERE topic_id = $1 AND partition_index = $2"
+                ),
+                &[&topic, &partition],
+            )
+            .unwrap()
+            .get(0)
+    }
 
     fn batch(producer_id: i64, sequence: i32, count: i32, digest: u8) -> BatchRef {
         BatchRef {
@@ -552,11 +613,12 @@ mod tests {
         let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
         let root = Catalog::open(&url, "catalog-integration-test").unwrap();
         let name = Uuid::new_v4().to_string();
-        let topic = root.create(&name, false).unwrap();
+        let topic = root.create(&name, 1, false).unwrap();
+        let log_id = partition_id(&root, topic.id, 0);
         let mut observer = connect(&config(&url).unwrap()).unwrap();
         let created: SystemTime = observer.query_one(
-            "SELECT committed_at FROM kafka_diskless.root_checkpoints WHERE topic_id = $1 AND end_offset = 0",
-            &[&topic.id],
+            "SELECT committed_at FROM kafka_diskless.root_checkpoints WHERE partition_id = $1 AND end_offset = 0",
+            &[&log_id],
         ).unwrap().get(0);
         let at = |time| create_branch_at(&url, &Uuid::new_v4().to_string(), ROOT, &name, time);
         assert_eq!(
@@ -572,11 +634,11 @@ mod tests {
         );
         let (pid, _) = root.init_producer().unwrap();
         let batch = batch(pid, 0, 3, 70);
-        assert_eq!(root.publish(&name, &batch), Ok(0));
-        assert_eq!(root.publish(&name, &batch), Ok(0));
+        assert_eq!(root.publish(&name, 0, &batch), Ok(0));
+        assert_eq!(root.publish(&name, 0, &batch), Ok(0));
         let first_commit: SystemTime = observer.query_one(
-            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE topic_id = $1",
-            &[&topic.id],
+            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE partition_id = $1",
+            &[&log_id],
         ).unwrap().get(0);
         assert_eq!(at(first_commit).unwrap().fork_offset, 3);
 
@@ -585,13 +647,13 @@ mod tests {
         let mut publication = observer.transaction().unwrap();
         for (base, count) in [(3i64, 4i32), (7, 2)] {
             publication.execute(
-                "INSERT INTO kafka_diskless.batches (topic_id, base_offset, record_count, object_key, digest, size_bytes)
-                 VALUES ($1, $2, $3, 'staged', $4, 100)", &[&topic.id, &base, &count, &&[71u8; 32][..]],
+                "INSERT INTO kafka_diskless.batches (partition_id, base_offset, record_count, object_key, digest, size_bytes)
+                 VALUES ($1, $2, $3, 'staged', $4, 100)", &[&log_id, &base, &count, &&[71u8; 32][..]],
             ).unwrap();
             publication
                 .execute(
-                    "UPDATE kafka_diskless.topics SET next_offset = $2 WHERE id = $1",
-                    &[&topic.id, &(base + i64::from(count))],
+                    "UPDATE kafka_diskless.root_partitions SET next_offset = $2 WHERE id = $1",
+                    &[&log_id, &(base + i64::from(count))],
                 )
                 .unwrap();
         }
@@ -606,8 +668,8 @@ mod tests {
             assert_eq!(fork.join().unwrap().unwrap().fork_offset, 3);
         });
         let second_commit: SystemTime = observer.query_one(
-            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE topic_id = $1 AND base_offset = 3",
-            &[&topic.id],
+            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE partition_id = $1 AND base_offset = 3",
+            &[&log_id],
         ).unwrap().get(0);
         assert!(second_commit > point);
         assert_eq!(
@@ -620,14 +682,14 @@ mod tests {
         let mut aborted = observer.transaction().unwrap();
         aborted
             .execute(
-                "UPDATE kafka_diskless.topics SET next_offset = 100 WHERE id = $1",
-                &[&topic.id],
+                "UPDATE kafka_diskless.root_partitions SET next_offset = 100 WHERE id = $1",
+                &[&log_id],
             )
             .unwrap();
         aborted.rollback().unwrap();
         let rows = observer.query(
-            "SELECT end_offset, committed_at FROM kafka_diskless.root_checkpoints WHERE topic_id = $1 ORDER BY end_offset",
-            &[&topic.id],
+            "SELECT end_offset, committed_at FROM kafka_diskless.root_checkpoints WHERE partition_id = $1 ORDER BY end_offset",
+            &[&log_id],
         ).unwrap();
         let history: Vec<(i64, SystemTime)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         assert_eq!(
@@ -648,10 +710,11 @@ mod tests {
         let store = "catalog-integration-test";
         let root = Catalog::open(&url, store).unwrap();
         let name = Uuid::new_v4().to_string();
-        let topic = root.create(&name, false).unwrap();
+        let topic = root.create(&name, 1, false).unwrap();
+        let log_id = partition_id(&root, topic.id, 0);
         let (pid, _) = root.init_producer().unwrap();
         let item = batch(pid, 0, 2, 8);
-        assert_eq!(root.publish(&name, &item), Ok(0));
+        assert_eq!(root.publish(&name, 0, &item), Ok(0));
         let mut observer = connect(&config(&url).unwrap()).unwrap();
         let now = |c: &mut Client| {
             c.query_one("SELECT clock_timestamp()", &[])
@@ -665,8 +728,8 @@ mod tests {
             .execute(
                 "UPDATE kafka_diskless.root_checkpoints SET publication_xid =
              ((pg_current_xact_id()::text::numeric + 4294967296)::text)::xid8, committed_at = NULL
-             WHERE topic_id = $1 AND end_offset = 2",
-                &[&topic.id],
+             WHERE partition_id = $1 AND end_offset = 2",
+                &[&log_id],
             )
             .unwrap();
         let at = |time| create_branch_at(&url, &Uuid::new_v4().to_string(), ROOT, &name, time);
@@ -680,12 +743,12 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(at(now(&mut observer)).unwrap().fork_offset, 2);
-        assert_eq!(recovered.publish(&name, &item), Ok(0));
+        assert_eq!(recovered.publish(&name, 0, &item), Ok(0));
         observer.execute(
             "UPDATE kafka_diskless.root_checkpoints SET committed_at = clock_timestamp() + interval '1 day'
-             WHERE topic_id = $1 AND end_offset = 2", &[&topic.id],
+             WHERE partition_id = $1 AND end_offset = 2", &[&log_id],
         ).unwrap();
-        assert_eq!(recovered.publish(&name, &batch(pid, 2, 1, 9)), Ok(2));
+        assert_eq!(recovered.publish(&name, 0, &batch(pid, 2, 1, 9)), Ok(2));
         assert_eq!(
             at(now(&mut observer)).unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -729,7 +792,7 @@ mod tests {
         let name = Uuid::new_v4().to_string();
         let branch = Uuid::new_v4().to_string();
         let empty_branch = Uuid::new_v4().to_string();
-        writer.create(&name, false).unwrap();
+        writer.create(&name, 1, false).unwrap();
         assert_eq!(
             create_branch(&url, &empty_branch, ROOT, &name)
                 .unwrap()
@@ -751,7 +814,7 @@ mod tests {
                 "SELECT pg_backend_pid() FROM kafka_diskless.producers WHERE id = $1 FOR UPDATE",
                 &[&producer],
             ).unwrap().get(0);
-            let append = scope.spawn(|| writer.publish(&name, &batch(producer, 0, 42, 7)));
+            let append = scope.spawn(|| writer.publish(&name, 0, &batch(producer, 0, 42, 7)));
             wait_for_waiter(&mut lock, blocker);
             let fork = scope.spawn(|| create_branch(&url, &branch, ROOT, &name));
             wait_for_waiter(&mut lock, writer_pid);
@@ -761,14 +824,14 @@ mod tests {
             assert_eq!(fork.join().unwrap().unwrap().fork_offset, 42);
         });
         let child = Catalog::open_branch(&url, store, &branch).unwrap();
-        let (end, refs) = child.refs(&name, 41, 1).unwrap();
+        let (end, refs) = child.refs(&name, 0, 41, 1).unwrap();
         assert_eq!((end, refs.len(), refs[0].base), (42, 1, 0));
         let empty = Catalog::open_branch(&url, store, &empty_branch).unwrap();
-        assert!(empty.refs(&name, 0, 1).unwrap().1.is_empty());
+        assert!(empty.refs(&name, 0, 0, 1).unwrap().1.is_empty());
         let (empty_pid, _) = empty.init_producer().unwrap();
-        assert_eq!(empty.publish(&name, &batch(empty_pid, 0, 1, 9)), Ok(0));
+        assert_eq!(empty.publish(&name, 0, &batch(empty_pid, 0, 1, 9)), Ok(0));
         assert_eq!(
-            child.publish(&name, &batch(empty_pid, 0, 1, 9)),
+            child.publish(&name, 0, &batch(empty_pid, 0, 1, 9)),
             Err(ResponseError::UnknownProducerId.code())
         );
     }
@@ -782,9 +845,9 @@ mod tests {
         let root = open(ROOT);
         let name = Uuid::new_v4().to_string();
         let branch = Uuid::new_v4().to_string();
-        let root_topic = root.create(&name, false).unwrap();
+        let root_topic = root.create(&name, 1, false).unwrap();
         let (root_pid, _) = root.init_producer().unwrap();
-        assert_eq!(root.publish(&name, &batch(root_pid, 0, 3, 1)), Ok(0));
+        assert_eq!(root.publish(&name, 0, &batch(root_pid, 0, 3, 1)), Ok(0));
 
         assert!(Catalog::open_branch(&url, store, &branch).is_err());
         assert_eq!(
@@ -821,42 +884,46 @@ mod tests {
         let child_cluster = child.cluster_id.clone();
         assert_ne!(child_cluster, root.cluster_id);
         assert_eq!(
-            child.create(&name, false).unwrap_err(),
+            child.create(&name, 1, false).unwrap_err(),
             ResponseError::TopicAlreadyExists.code()
         );
         assert_eq!(
-            child.create("other-topic", true).unwrap_err(),
+            child.create("other-topic", 1, true).unwrap_err(),
             ResponseError::PolicyViolation.code()
         );
+        let child_log = partition_id(&child, child_topic, 0);
         let copied: i64 = child
             .connection()
             .unwrap()
             .query_one(
-                "SELECT count(*) FROM kafka_diskless.branch_batches WHERE topic_id = $1",
-                &[&child_topic],
+                "SELECT count(*) FROM kafka_diskless.branch_batches WHERE partition_id = $1",
+                &[&child_log],
             )
             .unwrap()
             .get(0);
         assert_eq!(copied, 0);
-        assert_eq!(root.publish(&name, &batch(root_pid, 3, 3, 2)), Ok(3));
-        assert_eq!(child.end(&name), Ok(3));
+        assert_eq!(root.publish(&name, 0, &batch(root_pid, 3, 3, 2)), Ok(3));
+        assert_eq!(child.end(&name, 0), Ok(3));
         let (child_pid, _) = child.init_producer().unwrap();
         assert_eq!(
-            child.publish(&name, &batch(root_pid, 0, 1, 3)),
+            child.publish(&name, 0, &batch(root_pid, 0, 1, 3)),
             Err(ResponseError::UnknownProducerId.code())
         );
         assert_eq!(
-            root.publish(&name, &batch(child_pid, 0, 1, 4)),
+            root.publish(&name, 0, &batch(child_pid, 0, 1, 4)),
             Err(ResponseError::UnknownProducerId.code())
         );
-        assert_eq!(child.publish(&name, &batch(child_pid, 0, 2, 5)), Ok(3));
+        assert_eq!(child.publish(&name, 0, &batch(child_pid, 0, 2, 5)), Ok(3));
         drop(child);
 
         let reopened = open(&branch);
         assert_eq!(reopened.cluster_id, child_cluster);
         assert_eq!(reopened.topics().unwrap()[0].id, child_topic);
-        assert_eq!(reopened.publish(&name, &batch(child_pid, 0, 2, 5)), Ok(3));
-        let (end, rows) = reopened.refs(&name, 1, 200).unwrap();
+        assert_eq!(
+            reopened.publish(&name, 0, &batch(child_pid, 0, 2, 5)),
+            Ok(3)
+        );
+        let (end, rows) = reopened.refs(&name, 0, 1, 200).unwrap();
         assert_eq!(end, 5);
         assert_eq!(
             rows.iter()
@@ -864,14 +931,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 1), (3, 5)]
         );
-        assert_eq!(reopened.refs(&name, 3, 1).unwrap().1[0].digest, [5; 32]);
-        assert_eq!(reopened.refs(&name, 0, 150).unwrap().1.len(), 1);
-        assert_eq!(root.refs(&name, 3, 1).unwrap().1[0].digest, [2; 32]);
+        assert_eq!(reopened.refs(&name, 0, 3, 1).unwrap().1[0].digest, [5; 32]);
+        assert_eq!(reopened.refs(&name, 0, 0, 150).unwrap().1.len(), 1);
+        assert_eq!(root.refs(&name, 0, 3, 1).unwrap().1[0].digest, [2; 32]);
     }
 
     #[test]
     #[ignore = "set KAFKA_DISKLESS_TEST_DATABASE_URL to a disposable PostgreSQL database"]
-    fn branch_topics_have_independent_prefixes_and_producer_sequences() {
+    fn branch_partitions_have_independent_prefixes_and_producer_sequences() {
         let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
         let store = "catalog-integration-test";
         let root = Catalog::open(&url, store).unwrap();
@@ -879,67 +946,105 @@ mod tests {
         let payments = Uuid::new_v4().to_string();
         let excluded = Uuid::new_v4().to_string();
         let branch = Uuid::new_v4().to_string();
-        let root_orders = root.create(&orders, false).unwrap();
-        let root_payments = root.create(&payments, false).unwrap();
-        root.create(&excluded, false).unwrap();
+        let root_orders = root.create(&orders, 3, false).unwrap();
+        let root_payments = root.create(&payments, 2, false).unwrap();
+        assert_eq!(root.create(&excluded, -1, false).unwrap().partitions, 1);
 
-        let (root_pid, _) = root.init_producer().unwrap();
-        assert_eq!(root.publish(&orders, &batch(root_pid, 0, 2, 1)), Ok(0));
-        assert_eq!(root.publish(&payments, &batch(root_pid, 0, 4, 2)), Ok(0));
-        assert_eq!(
-            create_branch_topics(&url, &branch, ROOT, &[&orders, &payments], None).unwrap(),
-            [(orders.clone(), 2), (payments.clone(), 4)]
-        );
-
-        let child = Catalog::open_branch(&url, store, &branch).unwrap();
-        let topics = || {
-            child
+        let metadata = |catalog: &Catalog| {
+            catalog
                 .topics()
                 .unwrap()
                 .into_iter()
-                .map(|topic| (topic.name, topic.id))
+                .map(|t| (t.name, (t.id, t.partitions)))
                 .collect::<BTreeMap<_, _>>()
         };
-        let child_topics = topics();
+        let root_topics = metadata(&root);
+        assert_eq!(root_topics[&orders], (root_orders.id, 3));
+        assert_eq!(root_topics[&payments], (root_payments.id, 2));
+        let (root_pid, _) = root.init_producer().unwrap();
+        assert_eq!(root.publish(&orders, 0, &batch(root_pid, 0, 2, 1)), Ok(0));
+        assert_eq!(root.publish(&orders, 1, &batch(root_pid, 0, 5, 7)), Ok(0));
+        assert_eq!(root.publish(&payments, 0, &batch(root_pid, 0, 4, 2)), Ok(0));
+        assert_eq!(
+            create_branch_partitions(&url, &branch, ROOT, &[&orders, &payments], None).unwrap(),
+            [
+                (orders.clone(), 0, 2),
+                (orders.clone(), 1, 5),
+                (orders.clone(), 2, 0),
+                (payments.clone(), 0, 4),
+                (payments.clone(), 1, 0)
+            ]
+        );
+        let child = Catalog::open_branch(&url, store, &branch).unwrap();
+        let child_topics = metadata(&child);
         assert_eq!(child_topics.len(), 2);
-        assert_ne!(child_topics[&orders], child_topics[&payments]);
-        assert_ne!(child_topics[&orders], root_orders.id);
-        assert_ne!(child_topics[&payments], root_payments.id);
+        assert_eq!((child_topics[&orders].1, child_topics[&payments].1), (3, 2));
+        assert_ne!(child_topics[&orders].0, child_topics[&payments].0);
+        assert_ne!(child_topics[&orders].0, root_orders.id);
+        assert_ne!(child_topics[&payments].0, root_payments.id);
         assert_ne!(child.cluster_id, root.cluster_id);
-        assert_eq!(child.end(&excluded), Err(UNKNOWN_PARTITION));
-        assert_eq!(child.refs(&excluded, 0, 100).err(), Some(UNKNOWN_PARTITION));
+        assert_eq!(child.end(&excluded, 0), Err(UNKNOWN_PARTITION));
+        assert_eq!(
+            child.refs(&excluded, 0, 0, 100).err(),
+            Some(UNKNOWN_PARTITION)
+        );
 
-        assert_eq!(root.publish(&orders, &batch(root_pid, 2, 1, 3)), Ok(2));
-        assert_eq!(root.publish(&payments, &batch(root_pid, 4, 1, 4)), Ok(4));
-        assert_eq!(child.end(&orders), Ok(2));
-        assert_eq!(child.end(&payments), Ok(4));
+        assert_eq!(root.publish(&orders, 0, &batch(root_pid, 2, 1, 3)), Ok(2));
+        assert_eq!(root.publish(&orders, 1, &batch(root_pid, 5, 1, 8)), Ok(5));
+        assert_eq!(root.publish(&payments, 0, &batch(root_pid, 4, 1, 4)), Ok(4));
+        assert_eq!(child.end(&orders, 0), Ok(2));
+        assert_eq!(child.end(&orders, 1), Ok(5));
+        assert_eq!(child.end(&orders, 2), Ok(0));
+        assert_eq!(child.end(&payments, 0), Ok(4));
 
         let (child_pid, _) = child.init_producer().unwrap();
         let orders_batch = batch(child_pid, 0, 3, 5);
         let payments_batch = batch(child_pid, 0, 2, 6);
-        assert_eq!(child.publish(&orders, &orders_batch), Ok(2));
-        assert_eq!(child.publish(&payments, &payments_batch), Ok(4));
+        for (catalog, pid) in [(&root, root_pid), (&child, child_pid)] {
+            for invalid in [-1, 3] {
+                assert_eq!(catalog.end(&orders, invalid), Err(UNKNOWN_PARTITION));
+                assert_eq!(
+                    catalog.refs(&orders, invalid, 0, 100).err(),
+                    Some(UNKNOWN_PARTITION)
+                );
+                assert_eq!(
+                    catalog.publish(&orders, invalid, &batch(pid, 0, 1, 9)),
+                    Err(UNKNOWN_PARTITION)
+                );
+            }
+        }
+        assert_eq!(child.publish(&orders, 0, &orders_batch), Ok(2));
+        assert_eq!(child.publish(&orders, 1, &orders_batch), Ok(5));
+        assert_eq!(child.publish(&orders, 2, &orders_batch), Ok(0));
+        assert_eq!(child.publish(&payments, 0, &payments_batch), Ok(4));
         assert_eq!(
-            child.publish(&excluded, &orders_batch),
+            child.publish(&excluded, 0, &orders_batch),
             Err(UNKNOWN_PARTITION)
         );
         reconnect(&child, &root);
-        assert_eq!(topics(), child_topics);
-        assert_eq!(child.publish(&orders, &orders_batch), Ok(2));
-        assert_eq!(child.publish(&payments, &payments_batch), Ok(4));
+        assert_eq!(metadata(&child), child_topics);
+        assert_eq!(child.publish(&orders, 0, &orders_batch), Ok(2));
+        assert_eq!(child.publish(&orders, 1, &orders_batch), Ok(5));
+        assert_eq!(child.publish(&orders, 2, &orders_batch), Ok(0));
+        assert_eq!(child.publish(&payments, 0, &payments_batch), Ok(4));
 
-        let read = |catalog: &Catalog, name, from| {
-            let (end, rows) = catalog.refs(name, from, 200).unwrap();
+        let read = |catalog: &Catalog, name, partition, from| {
+            let (end, rows) = catalog.refs(name, partition, from, 200).unwrap();
             let offsets = rows
                 .iter()
                 .map(|r| (r.base, r.digest[0]))
                 .collect::<Vec<_>>();
             (end, offsets)
         };
-        assert_eq!(read(&child, &orders, 1), (5, vec![(0, 1), (2, 5)]));
-        assert_eq!(read(&child, &payments, 3), (6, vec![(0, 2), (4, 6)]));
-        assert_eq!(read(&root, &orders, 2), (3, vec![(2, 3)]));
-        assert_eq!(read(&root, &payments, 4), (5, vec![(4, 4)]));
+        assert_eq!(read(&child, &orders, 0, 1), (5, vec![(0, 1), (2, 5)]));
+        assert_eq!(read(&child, &orders, 1, 4), (8, vec![(0, 7), (5, 5)]));
+        assert_eq!(read(&child, &orders, 2, 0), (3, vec![(0, 5)]));
+        assert_eq!(read(&child, &payments, 0, 3), (6, vec![(0, 2), (4, 6)]));
+        assert_eq!(read(&child, &payments, 1, 0), (0, vec![]));
+        assert_eq!(read(&root, &orders, 0, 2), (3, vec![(2, 3)]));
+        assert_eq!(read(&root, &orders, 1, 5), (6, vec![(5, 8)]));
+        assert_eq!(read(&root, &orders, 2, 0), (0, vec![]));
+        assert_eq!(read(&root, &payments, 0, 4), (5, vec![(4, 4)]));
     }
 
     #[test]
@@ -950,10 +1055,22 @@ mod tests {
         let first = open();
         let second = open();
         let name = Uuid::new_v4().to_string();
-        first.create(&name, true).unwrap();
-        assert_eq!(first.end(&name), Err(UNKNOWN_PARTITION));
-        let topic = first.create(&name, false).unwrap();
-        assert_eq!(second.create(&name, false).unwrap_err(), 36);
+        for invalid in [-2, 0, MAX_PARTITIONS + 1] {
+            assert_eq!(
+                first.create(&name, invalid, false).unwrap_err(),
+                ResponseError::InvalidPartitions.code()
+            );
+        }
+        assert_eq!(
+            first
+                .create(&name, MAX_PARTITIONS, true)
+                .unwrap()
+                .partitions,
+            MAX_PARTITIONS
+        );
+        assert_eq!(first.end(&name, 0), Err(UNKNOWN_PARTITION));
+        let topic = first.create(&name, 1, false).unwrap();
+        assert_eq!(second.create(&name, 1, false).unwrap_err(), 36);
         assert_eq!(second.cluster_id, first.cluster_id);
         assert!(Catalog::open(&url, "different-store").is_err());
 
@@ -963,7 +1080,7 @@ mod tests {
         let race = |catalog: &Catalog| {
             let retry = batch(pid, 0, 3, 42);
             barrier.wait();
-            catalog.publish(&name, &retry)
+            catalog.publish(&name, 0, &retry)
         };
         thread::scope(|scope| {
             let left = scope.spawn(|| race(&first));
@@ -972,26 +1089,26 @@ mod tests {
             assert_eq!(right.join().unwrap(), Ok(0));
         });
 
-        let (end, refs) = second.refs(&name, 1, 1).unwrap();
+        let (end, refs) = second.refs(&name, 0, 1, 1).unwrap();
         assert_eq!((end, refs.len(), refs[0].base), (3, 1, 0));
         assert_eq!(refs[0].digest, [42; 32]);
         assert_eq!(
-            second.publish(&name, &batch(pid, 0, 3, 43)),
+            second.publish(&name, 0, &batch(pid, 0, 3, 43)),
             Err(SEQUENCE_ERROR)
         );
         assert_eq!(
-            second.publish(&name, &batch(pid, 0, 2, 42)),
+            second.publish(&name, 0, &batch(pid, 0, 2, 42)),
             Err(SEQUENCE_ERROR)
         );
         assert_eq!(
-            second.publish(&name, &batch(pid, 4, 1, 44)),
+            second.publish(&name, 0, &batch(pid, 4, 1, 44)),
             Err(SEQUENCE_ERROR)
         );
-        assert_eq!(second.publish(&name, &batch(i64::MAX, 0, 3, 0)), Err(59));
+        assert_eq!(second.publish(&name, 0, &batch(i64::MAX, 0, 3, 0)), Err(59));
         let mut fenced = batch(pid, 3, 1, 0);
         fenced.epoch = 1;
-        assert_eq!(second.publish(&name, &fenced), Err(47));
-        assert_eq!(second.end(&name), Ok(3));
+        assert_eq!(second.publish(&name, 0, &fenced), Err(47));
+        assert_eq!(second.end(&name, 0), Ok(3));
 
         drop(second);
         let recovered = open();
@@ -1002,55 +1119,55 @@ mod tests {
                 .iter()
                 .any(|t| t.name == name && t.id == topic.id)
         );
-        assert_eq!(recovered.publish(&name, &batch(pid, 0, 3, 42)), Ok(0));
+        assert_eq!(recovered.publish(&name, 0, &batch(pid, 0, 3, 42)), Ok(0));
         for sequence in 3..8 {
             assert_eq!(
-                recovered.publish(&name, &batch(pid, sequence, 1, 44)),
+                recovered.publish(&name, 0, &batch(pid, sequence, 1, 44)),
                 Ok(i64::from(sequence))
             );
         }
         assert_eq!(
-            recovered.publish(&name, &batch(pid, 0, 3, 42)),
+            recovered.publish(&name, 0, &batch(pid, 0, 3, 42)),
             Err(SEQUENCE_ERROR)
         );
-        assert_eq!(recovered.publish(&name, &batch(pid, 3, 1, 44)), Ok(3));
-        assert_eq!(recovered.end(&name), Ok(8));
+        assert_eq!(recovered.publish(&name, 0, &batch(pid, 3, 1, 44)), Ok(3));
+        assert_eq!(recovered.end(&name, 0), Ok(8));
 
         let (next_pid, _) = recovered.init_producer().unwrap();
         assert_ne!(pid, next_pid);
         // Large synthetic counts exercise sequence rollover without allocating record payloads.
         assert_eq!(
-            first.publish(&name, &batch(next_pid, 0, i32::MAX, 50)),
+            first.publish(&name, 0, &batch(next_pid, 0, i32::MAX, 50)),
             Ok(8)
         );
         assert_eq!(
-            first.publish(&name, &batch(next_pid, i32::MAX, 2, 51)),
+            first.publish(&name, 0, &batch(next_pid, i32::MAX, 2, 51)),
             Ok(8 + i64::from(i32::MAX))
         );
         assert_eq!(
-            first.publish(&name, &batch(next_pid, 1, 1, 52)),
+            first.publish(&name, 0, &batch(next_pid, 1, 1, 52)),
             Ok(10 + i64::from(i32::MAX))
         );
 
         let mut ordinary = batch(-1, -1, 1, 53);
         ordinary.epoch = -1;
         let last = 11 + i64::from(i32::MAX);
-        assert_eq!(first.publish(&name, &ordinary), Ok(last));
-        assert_eq!(first.publish(&name, &ordinary), Ok(last + 1));
-        assert_eq!(first.refs(&name, last, 100).unwrap().1.len(), 1);
-        assert_eq!(first.refs(&name, last + 2, 100).unwrap().1.len(), 0);
-        assert_eq!(first.refs(&name, last + 3, 100).err(), Some(1));
+        assert_eq!(first.publish(&name, 0, &ordinary), Ok(last));
+        assert_eq!(first.publish(&name, 0, &ordinary), Ok(last + 1));
+        assert_eq!(first.refs(&name, 0, last, 100).unwrap().1.len(), 1);
+        assert_eq!(first.refs(&name, 0, last + 2, 100).unwrap().1.len(), 0);
+        assert_eq!(first.refs(&name, 0, last + 3, 100).err(), Some(1));
 
         for offset in last + 2..last + 66 {
-            assert_eq!(first.publish(&name, &ordinary), Ok(offset));
+            assert_eq!(first.publish(&name, 0, &ordinary), Ok(offset));
         }
-        let (end, page) = first.refs(&name, last, 6550).unwrap();
+        let (end, page) = first.refs(&name, 0, last, 6550).unwrap();
         assert_eq!((end, page.len(), page[64].base), (last + 66, 65, last + 64));
 
         // Lose the database connection between requests. An in-flight request may fail
         // once, but subsequent requests must reconnect to the same durable catalog.
         reconnect(&first, &recovered);
-        assert_eq!(first.end(&name), Ok(end));
+        assert_eq!(first.end(&name, 0), Ok(end));
     }
 
     fn reconnect(catalog: &Catalog, observer: &Catalog) {

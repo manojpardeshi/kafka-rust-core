@@ -8,7 +8,7 @@ fi
 case $1 in
   write|verify|cluster-seed|cluster-failover|cluster-minority|cluster-rejoin|cluster-audit|\
   crash-producer|crash-probe-upload|crash-probe-commit|branch-seed|branch-diverge|branch-audit|\
-  pit-write|pit-audit|multi-write|multi-audit) ;;
+  pit-write|pit-audit|multi-write|multi-audit|partitions-write|partitions-audit) ;;
   *) echo "Unknown phase: $1" >&2; exit 2 ;;
 esac
 

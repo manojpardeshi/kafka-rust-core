@@ -2,7 +2,7 @@
 mod blob;
 mod catalog;
 
-use crate::broker::{Topic, valid_name};
+use crate::broker::Topic;
 use crate::storage::batch;
 use blob::Blob;
 use catalog::{BatchRef, Catalog, Stored};
@@ -12,7 +12,6 @@ use std::io;
 use uuid::Uuid;
 
 const STORAGE_ERROR: i16 = 56;
-const UNKNOWN_PARTITION: i16 = 3;
 
 pub struct Diskless {
     blobs: Blob,
@@ -24,14 +23,6 @@ pub struct Diskless {
 fn io_failure(e: io::Error) -> i16 {
     eprintln!("diskless object operation failed: {}", e.kind());
     STORAGE_ERROR
-}
-
-fn check_partition(partition: i32) -> Result<(), i16> {
-    if partition == 0 {
-        Ok(())
-    } else {
-        Err(UNKNOWN_PARTITION)
-    }
 }
 
 impl Diskless {
@@ -73,13 +64,7 @@ impl Diskless {
     }
 
     pub fn create(&self, name: &str, partitions: i32, validate_only: bool) -> Result<Topic, i16> {
-        if !valid_name(name) {
-            return Err(17);
-        }
-        if !matches!(partitions, -1 | 1) {
-            return Err(37);
-        }
-        self.db.create(name, validate_only)
+        self.db.create(name, partitions, validate_only)
     }
 
     pub fn init_producer(&self) -> Result<(i64, i16), i16> {
@@ -87,7 +72,8 @@ impl Diskless {
     }
 
     pub fn append(&self, name: &str, partition: i32, data: &[u8]) -> Result<i64, i16> {
-        check_partition(partition)?;
+        // Reject unknown partitions before uploading an object. Publication rechecks the head.
+        self.db.end(name, partition)?;
         let summary = batch::validate(data, |_, _| ()).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 76i16
@@ -104,13 +90,10 @@ impl Diskless {
             epoch: i16::from_be_bytes(data[51..53].try_into().unwrap()),
             sequence: i32::from_be_bytes(data[53..57].try_into().unwrap()),
         };
-        // Do not create an orphan for an unknown topic. Publication rechecks the
-        // partition and producer under its database lock.
-        self.db.end(name)?;
         self.blobs.put_new(&batch.key, data).map_err(io_failure)?;
         #[cfg(feature = "diskless-crash-tests")]
         self.at_boundary("after-upload", &batch);
-        let offset = self.db.publish(name, &batch)?;
+        let offset = self.db.publish(name, partition, &batch)?;
         #[cfg(feature = "diskless-crash-tests")]
         {
             eprintln!(
@@ -155,8 +138,7 @@ impl Diskless {
         offset: i64,
         max_bytes: usize,
     ) -> Result<(i64, Vec<u8>), i16> {
-        check_partition(p)?;
-        let (end, refs) = self.db.refs(name, offset, max_bytes)?;
+        let (end, refs) = self.db.refs(name, p, offset, max_bytes)?;
         let mut records = Vec::new();
         for item in refs {
             records.extend(self.read(&item)?);
@@ -165,15 +147,14 @@ impl Diskless {
     }
 
     pub fn end_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
-        check_partition(p)?;
-        self.db.end(name)
+        self.db.end(name, p)
     }
 
     pub fn offset_at(&self, name: &str, p: i32, timestamp: i64) -> Result<(i64, i64), i16> {
         let end = self.end_offset(name, p)?;
         let mut offset = 0;
         while offset < end {
-            let (_, refs) = self.db.refs(name, offset, 1024 * 1024)?;
+            let (_, refs) = self.db.refs(name, p, offset, 1024 * 1024)?;
             if refs.is_empty() {
                 return Err(STORAGE_ERROR);
             }

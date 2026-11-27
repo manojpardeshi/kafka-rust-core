@@ -40,7 +40,8 @@ pub mod catalog_db {
         let installed = tx
             .query_one(
                 "SELECT to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL,
-                        to_regclass('kafka_diskless.branch_topics') IS NOT NULL",
+                        to_regclass('kafka_diskless.branch_topics') IS NOT NULL,
+                        to_regclass('kafka_diskless.root_partitions') IS NOT NULL",
                 &[],
             )
             .map_err(database_error)?;
@@ -54,15 +55,25 @@ pub mod catalog_db {
             tx.batch_execute(include_str!("diskless/branch_topics.sql"))
                 .map_err(database_error)?;
         }
+        if !installed.get::<_, bool>(2) {
+            tx.batch_execute(include_str!("diskless/partitions.sql"))
+                .map_err(database_error)?;
+        }
         Ok(())
     }
 
     /// Persist actual commit timestamps promptly. This separate transaction is
     /// intentionally replayable after loss of the writer or its connection.
-    pub fn seal_root(client: &mut Client, topic: Uuid) -> Result<(), postgres::Error> {
-        client.query_one(
-            "SELECT kafka_diskless.seal_root_checkpoints($1, false)",
-            &[&topic],
+    pub fn seal_root(client: &mut Client, partition: Uuid) -> Result<(), postgres::Error> {
+        seal_roots(client, std::slice::from_ref(&partition))
+    }
+
+    pub fn seal_roots(client: &mut Client, partitions: &[Uuid]) -> Result<(), postgres::Error> {
+        // Match the lock order of forks that span these partitions.
+        client.query(
+            "SELECT kafka_diskless.seal_root_checkpoints(id, false)
+             FROM (SELECT id FROM unnest($1::uuid[]) AS parts(id) ORDER BY id) AS ordered",
+            &[&partitions],
         )?;
         Ok(())
     }
@@ -70,27 +81,27 @@ pub mod catalog_db {
     pub fn recover_root_history(client: &mut Client) -> io::Result<()> {
         let rows = client
             .query(
-                "SELECT DISTINCT topic_id FROM kafka_diskless.root_checkpoints
+                "SELECT DISTINCT partition_id FROM kafka_diskless.root_checkpoints
              WHERE publication_xid IS NOT NULL AND current_setting('track_commit_timestamp') = 'on'
              UNION
-             SELECT c.topic_id FROM kafka_diskless.root_checkpoints c JOIN kafka_diskless.topics t
-               ON (t.id, t.next_offset) = (c.topic_id, c.end_offset)
+             SELECT c.partition_id FROM kafka_diskless.root_checkpoints c JOIN kafka_diskless.root_partitions p
+               ON (p.id, p.next_offset) = (c.partition_id, c.end_offset)
              WHERE c.publication_xid IS NULL AND c.committed_at IS NULL
                AND current_setting('track_commit_timestamp') = 'on'",
                 &[],
             )
             .map_err(database_error)?;
         for row in rows {
-            let topic: Uuid = row.get(0);
+            let partition: Uuid = row.get(0);
             let rebased: bool = client
                 .query_one(
                     "SELECT kafka_diskless.seal_root_checkpoints($1, true)",
-                    &[&topic],
+                    &[&partition],
                 )
                 .map_err(database_error)?
                 .get(0);
             if rebased {
-                seal_root(client, topic).map_err(database_error)?;
+                seal_root(client, partition).map_err(database_error)?;
             }
         }
         Ok(())

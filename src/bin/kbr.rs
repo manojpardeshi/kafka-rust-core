@@ -1,13 +1,13 @@
 use std::{env, process::ExitCode, time::SystemTime};
 
 use chrono::DateTime;
-use kafka_rust_core::{LICENSE_TEXT, branch::create_branch_topics};
+use kafka_rust_core::{LICENSE_TEXT, branch::create_branch_partitions};
 
 const HELP: &str = "\
 Usage: kbr branch create NAME --from PARENT --topic TOPIC [--topic TOPIC ...] [--at RFC3339]
        kbr --license
 
-Create a branch at each selected parent topic's current end offset, or at a timestamp with --at.
+Fork every partition of the selected topics at its current end, or at one timestamp with --at.
 The timestamp requires a timezone, such as 2026-11-27T18:00:00Z.
 Fractional seconds are rounded down to microsecond precision.
 Set KAFKA_POSTGRES_URL to the broker's PostgreSQL connection URL.";
@@ -117,9 +117,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match create_branch_topics(&url, args.name, args.parent, &args.topics, args.at) {
-        Ok(topics) => {
-            if let [(topic, offset)] = topics.as_slice() {
+    match create_branch_partitions(&url, args.name, args.parent, &args.topics, args.at) {
+        Ok(partitions) => {
+            if let [(topic, 0, offset)] = partitions.as_slice() {
                 println!(
                     "Created branch '{}' from parent '{}' for topic '{}' at exclusive fork offset {}",
                     args.name, args.parent, topic, offset
@@ -129,8 +129,15 @@ fn main() -> ExitCode {
                     "Created branch '{}' from parent '{}'",
                     args.name, args.parent
                 );
-                for (topic, offset) in topics {
-                    println!("  '{topic}' at exclusive fork offset {offset}");
+                let show_partitions = partitions.iter().any(|(_, partition, _)| *partition != 0);
+                for (topic, partition, offset) in partitions {
+                    if show_partitions {
+                        println!(
+                            "  '{topic}' partition {partition} at exclusive fork offset {offset}"
+                        );
+                    } else {
+                        println!("  '{topic}' at exclusive fork offset {offset}");
+                    }
                 }
             }
             ExitCode::SUCCESS

@@ -61,7 +61,7 @@ public final class KafkaInterop {
             PitInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
-        if (phase.startsWith("multi-")) {
+        if (phase.startsWith("multi-") || phase.startsWith("partitions-")) {
             MultiInterop.run(phase, bootstrap, topic, checkpoint);
             return;
         }
