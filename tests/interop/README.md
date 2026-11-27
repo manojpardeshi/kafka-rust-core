@@ -169,3 +169,24 @@ tests/interop/run.sh cluster-rejoin "$bootstrap" "$topic" "$checkpoint"
 # Stop all three brokers, then start all three with their original addresses, configs, and data paths.
 tests/interop/run.sh cluster-audit "$bootstrap" "$topic" "$checkpoint"
 ```
+
+## Writable branch interoperability
+
+The Kafka 4.4.0 Java client creates a one-partition topic on the root and seeds offsets 0–41 with idempotence enabled. After the fork, a separate client connects to the child using the same topic name and verifies every inherited key, value, and ordered header. Each endpoint advertises only its own address and reports distinct cluster and topic IDs. Separate idempotent producers append to each endpoint. The root appends at offset 42 while the child's end remains 42. The child then appends its own record at 42. Both report beginning 0 and end 43, with their own key, value, and headers at offset 42. After a broker SIGKILL and restart, fresh clients read all 43 records from each endpoint and verify the saved IDs.
+
+Run [writable-branch.sh](writable-branch.sh) to orchestrate the scenario, or drive the client phases against an externally managed broker. Use a fresh topic and checkpoint path. The root and child endpoints must match the addresses advertised to the client.
+
+```sh
+scratch=$(mktemp -d)
+export KAFKA_INTEROP_BUILD_DIR="$scratch/target"
+root_endpoint=127.0.0.1:19092
+child_endpoint=127.0.0.1:19093
+topic="orders-${scratch##*.}"
+checkpoint="$scratch/checkpoint.properties"
+
+tests/interop/run.sh branch-seed "$root_endpoint" "$topic" "$checkpoint"
+# Fork the seeded topic at its current end and serve the child endpoint.
+tests/interop/run.sh branch-diverge "$root_endpoint,$child_endpoint" "$topic" "$checkpoint"
+# SIGKILL the broker and restart it with the same catalog, object store, and endpoints.
+tests/interop/run.sh branch-audit "$root_endpoint,$child_endpoint" "$topic" "$checkpoint"
+```

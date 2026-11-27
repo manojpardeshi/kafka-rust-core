@@ -12,10 +12,15 @@ version = "0.3.0-dev.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+default-run = "kafka-broker"
 
 [[bin]]
 name = "kafka-broker"
 path = "src/main.rs"
+
+[[bin]]
+name = "kbr"
+path = "src/bin/kbr.rs"
 
 [features]
 diskless-crash-tests = []

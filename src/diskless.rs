@@ -35,7 +35,7 @@ fn check_partition(partition: i32) -> Result<(), i16> {
 }
 
 impl Diskless {
-    pub fn open() -> io::Result<Self> {
+    pub fn open(branch: &str) -> io::Result<Self> {
         let url = env::var("KAFKA_POSTGRES_URL").map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -43,7 +43,7 @@ impl Diskless {
             )
         })?;
         let blobs = Blob::open()?;
-        let db = Catalog::open(&url, &blobs.identity())?;
+        let db = Catalog::open_branch(&url, &blobs.identity(), branch)?;
         #[cfg(feature = "diskless-crash-tests")]
         let pause = env::var("KAFKA_TEST_PAUSE_AT").ok();
         #[cfg(feature = "diskless-crash-tests")]

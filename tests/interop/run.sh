@@ -7,7 +7,7 @@ if [[ $# -ne 4 ]]; then
 fi
 case $1 in
   write|verify|cluster-seed|cluster-failover|cluster-minority|cluster-rejoin|cluster-audit|\
-  crash-producer|crash-probe-upload|crash-probe-commit) ;;
+  crash-producer|crash-probe-upload|crash-probe-commit|branch-seed|branch-diverge|branch-audit) ;;
   *) echo "Unknown phase: $1" >&2; exit 2 ;;
 esac
 

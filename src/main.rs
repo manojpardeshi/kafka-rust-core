@@ -25,6 +25,7 @@ struct Settings {
     advertised: Option<String>,
     cluster_config: Option<PathBuf>,
     diskless: bool,
+    branch: String,
     data_dir: PathBuf,
     segment_bytes: u64,
 }
@@ -35,13 +36,14 @@ impl Settings {
         let mut advertised = None;
         let mut cluster_config = None;
         let mut diskless = false;
+        let mut branch = None;
         let mut data_dir = None;
         let mut segment_bytes = None;
         let mut args = env::args().skip(1);
         while let Some(option) = args.next() {
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--diskless | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]"
+                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]"
                 );
                 return Ok(None);
             }
@@ -53,6 +55,7 @@ impl Settings {
             match option.as_str() {
                 "--listen" => listen = value,
                 "--advertise" => advertised = Some(value),
+                "--branch" => branch = Some(value),
                 "--cluster-config" => cluster_config = Some(value.into()),
                 "--data-dir" => data_dir = Some(value.into()),
                 "--segment-bytes" => {
@@ -70,8 +73,12 @@ impl Settings {
                 "--diskless uses PostgreSQL and Blob storage; omit cluster and local storage options",
             ));
         }
+        if branch.is_some() && !diskless {
+            return Err(invalid("--branch requires --diskless"));
+        }
         Ok(Some(Self {
             diskless,
+            branch: branch.unwrap_or_else(|| kafka_rust_core::branch::ROOT.to_owned()),
             advertised,
             cluster_config,
             listen,
@@ -107,7 +114,7 @@ fn main() -> io::Result<()> {
             1,
             advertised,
             if settings.diskless {
-                Broker::open_diskless(host, port)?
+                Broker::open_diskless(host, port, &settings.branch)?
             } else {
                 Broker::open(&settings.data_dir, settings.segment_bytes, host, port)?
             },

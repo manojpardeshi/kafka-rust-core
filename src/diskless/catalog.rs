@@ -1,9 +1,11 @@
 use std::io;
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
 
 use kafka_protocol::error::ResponseError;
-use postgres::{Client, Config, NoTls, Transaction};
+use kafka_rust_core::branch::ROOT;
+use kafka_rust_core::catalog_db::{config, connect, database_error, prepare_schema};
+use postgres::types::ToSql;
+use postgres::{Client, Config, GenericClient, Transaction};
 use uuid::Uuid;
 
 use crate::broker::{Topic, valid_name};
@@ -31,34 +33,54 @@ pub struct Stored {
     pub size: i32,
 }
 
+const ROOT_BATCHES: &str = "kafka_diskless.batches";
+const CHILD_BATCHES: &str = "kafka_diskless.branch_batches";
+
+struct Child {
+    name: String,
+    cluster_id: Uuid,
+    topic: Topic,
+    parent_topic_id: Uuid,
+    fork_offset: i64,
+}
+
+impl Child {
+    fn load(client: &mut impl GenericClient, name: &str) -> io::Result<Self> {
+        let row = client
+            .query_opt(
+                "SELECT b.cluster_id, b.topic_id, t.name, t.id, b.fork_offset
+                 FROM kafka_diskless.branches b JOIN kafka_diskless.topics t ON t.id = b.parent_topic_id
+                 WHERE b.name = $1",
+                &[&name],
+            )
+            .map_err(database_error)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown diskless branch"))?;
+        Ok(Self {
+            name: name.to_owned(),
+            cluster_id: row.get(0),
+            topic: Topic {
+                id: row.get(1),
+                name: row.get(2),
+                partitions: 1,
+            },
+            parent_topic_id: row.get(3),
+            fork_offset: row.get(4),
+        })
+    }
+}
+
 pub struct Catalog {
     pub cluster_id: String,
+    root_id: String,
+    child: Option<Child>,
     store_identity: String,
     config: Config,
     client: Mutex<Client>,
 }
 
-// PostgreSQL error details (including a DSN or query parameters) can contain secrets.
-fn database_error(err: postgres::Error) -> io::Error {
-    let code = err.code().map_or("unavailable", |state| state.code());
-    io::Error::other(format!("diskless PostgreSQL error ({code})"))
-}
-
 fn storage_error(err: postgres::Error) -> i16 {
     eprintln!("{}", database_error(err));
     STORAGE_ERROR
-}
-
-fn connect(config: &Config) -> io::Result<Client> {
-    let mut client = config.connect(NoTls).map_err(database_error)?;
-    client
-        .batch_execute(
-            "SET search_path TO pg_catalog;
-             SET synchronous_commit TO on;
-             SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
-        )
-        .map_err(database_error)?;
-    Ok(client)
 }
 
 fn cluster_id(row: postgres::Row, store_identity: &str) -> io::Result<String> {
@@ -74,29 +96,38 @@ fn cluster_id(row: postgres::Row, store_identity: &str) -> io::Result<String> {
 }
 
 impl Catalog {
+    #[cfg(test)]
     pub fn open(url: &str, store_identity: &str) -> io::Result<Self> {
-        let mut config: Config = url.parse().map_err(database_error)?;
-        config.connect_timeout(Duration::from_secs(5));
+        Self::open_branch(url, store_identity, ROOT)
+    }
+
+    pub fn open_branch(url: &str, store_identity: &str, branch: &str) -> io::Result<Self> {
+        let config = config(url)?;
         let mut client = connect(&config)?;
         let mut tx = client.transaction().map_err(database_error)?;
-        // Concurrent first boots must agree on the same schema, cluster ID and object store.
-        tx.batch_execute("SELECT pg_advisory_xact_lock(1801545313, 1)")
-            .map_err(database_error)?;
-        tx.batch_execute(include_str!("schema.sql"))
-            .map_err(database_error)?;
+        prepare_schema(&mut tx)?;
         tx.execute(
             "INSERT INTO kafka_diskless.cluster (singleton, version, cluster_id, store_identity)
              VALUES (true, 1, $1, $2) ON CONFLICT (singleton) DO NOTHING",
             &[&Uuid::new_v4(), &store_identity],
         )
         .map_err(database_error)?;
-        let id = cluster_id(
+        let root_id = cluster_id(
             tx.query_one(CLUSTER_ROW, &[]).map_err(database_error)?,
             store_identity,
         )?;
+        let child = if branch == ROOT {
+            None
+        } else {
+            Some(Child::load(&mut tx, branch)?)
+        };
         tx.commit().map_err(database_error)?;
         Ok(Self {
-            cluster_id: id,
+            cluster_id: child
+                .as_ref()
+                .map_or_else(|| root_id.clone(), |b| b.cluster_id.to_string()),
+            root_id,
+            child,
             store_identity: store_identity.to_owned(),
             config,
             client: Mutex::new(client),
@@ -108,9 +139,14 @@ impl Catalog {
         if client.is_closed() {
             let mut fresh = connect(&self.config).map_err(|_| STORAGE_ERROR)?;
             let row = fresh.query_one(CLUSTER_ROW, &[]).map_err(storage_error)?;
-            if cluster_id(row, &self.store_identity).map_err(|_| STORAGE_ERROR)? != self.cluster_id
-            {
+            if cluster_id(row, &self.store_identity).map_err(|_| STORAGE_ERROR)? != self.root_id {
                 return Err(STORAGE_ERROR);
+            }
+            if let Some(child) = &self.child {
+                let current = Child::load(&mut fresh, &child.name).map_err(|_| STORAGE_ERROR)?;
+                if current.cluster_id != child.cluster_id || current.topic.id != child.topic.id {
+                    return Err(STORAGE_ERROR);
+                }
             }
             *client = fresh;
         }
@@ -118,6 +154,9 @@ impl Catalog {
     }
 
     pub fn topics(&self) -> Result<Vec<Topic>, i16> {
+        if let Some(child) = &self.child {
+            return Ok(vec![child.topic.clone()]);
+        }
         Ok(self
             .connection()?
             .query(
@@ -137,6 +176,13 @@ impl Catalog {
     pub fn create(&self, name: &str, validate_only: bool) -> Result<Topic, i16> {
         if !valid_name(name) {
             return Err(ResponseError::InvalidTopicException.code());
+        }
+        if let Some(child) = &self.child {
+            return Err(if child.topic.name == name {
+                ResponseError::TopicAlreadyExists.code()
+            } else {
+                ResponseError::PolicyViolation.code()
+            });
         }
         let topic = Topic {
             name: name.to_owned(),
@@ -170,14 +216,68 @@ impl Catalog {
     }
 
     pub fn init_producer(&self) -> Result<(i64, i16), i16> {
-        let row = self
-            .connection()?
-            .query_one(
+        let mut client = self.connection()?;
+        let row = if let Some(child) = &self.child {
+            client.query_one(
+                "INSERT INTO kafka_diskless.branch_producers (cluster_id)
+                 VALUES ($1) RETURNING id, epoch",
+                &[&child.cluster_id],
+            )
+        } else {
+            client.query_one(
                 "INSERT INTO kafka_diskless.producers DEFAULT VALUES RETURNING id, epoch",
                 &[],
             )
-            .map_err(storage_error)?;
+        };
+        let row = row.map_err(storage_error)?;
         Ok((row.get(0), row.get(1)))
+    }
+
+    fn head(
+        &self,
+        client: &mut impl GenericClient,
+        name: &str,
+        lock: bool,
+    ) -> Result<(Uuid, i64), i16> {
+        let (query, key): (&str, &(dyn ToSql + Sync)) = if let Some(child) = &self.child {
+            if name != child.topic.name {
+                return Err(UNKNOWN_PARTITION);
+            }
+            (
+                "SELECT topic_id, next_offset FROM kafka_diskless.branches WHERE topic_id = $1",
+                &child.topic.id,
+            )
+        } else {
+            (
+                "SELECT id, next_offset FROM kafka_diskless.topics WHERE name = $1",
+                &name,
+            )
+        };
+        let suffix = if lock { " FOR UPDATE" } else { "" };
+        let row = client
+            .query_opt(&format!("{query}{suffix}"), &[key])
+            .map_err(storage_error)?
+            .ok_or(UNKNOWN_PARTITION)?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    fn batch_table(&self) -> &'static str {
+        if self.child.is_some() {
+            CHILD_BATCHES
+        } else {
+            ROOT_BATCHES
+        }
+    }
+
+    // The parent prefix and the local suffix are immutable, disjoint ranges.
+    fn source_at(&self, topic: Uuid, offset: i64, end: i64) -> (&'static str, Uuid, i64) {
+        if let Some(child) = &self.child
+            && offset < child.fork_offset
+        {
+            (ROOT_BATCHES, child.parent_topic_id, child.fork_offset)
+        } else {
+            (self.batch_table(), topic, end)
+        }
     }
 
     pub fn publish(&self, name: &str, batch: &BatchRef) -> Result<i64, i16> {
@@ -186,19 +286,11 @@ impl Catalog {
         }
         let mut client = self.connection()?;
         let mut tx = client.transaction().map_err(storage_error)?;
-        let row = tx
-            .query_opt(
-                "SELECT id, next_offset FROM kafka_diskless.topics WHERE name = $1 FOR UPDATE",
-                &[&name],
-            )
-            .map_err(storage_error)?
-            .ok_or(UNKNOWN_PARTITION)?;
-        let id: Uuid = row.get(0);
-        let base: i64 = row.get(1);
+        let (id, base) = self.head(&mut tx, name, true)?;
         let producer = match batch.producer_id {
             -1 if batch.epoch == -1 && batch.sequence == -1 => None,
             0.. if batch.epoch >= 0 && batch.sequence >= 0 => {
-                if let Some(previous) = previous_offset(&mut tx, id, batch)? {
+                if let Some(previous) = self.previous_offset(&mut tx, id, batch)? {
                     tx.commit().map_err(storage_error)?;
                     return Ok(previous);
                 }
@@ -210,10 +302,13 @@ impl Catalog {
             .checked_add(i64::from(batch.count))
             .ok_or(STORAGE_ERROR)?;
         tx.execute(
-            "INSERT INTO kafka_diskless.batches
+            &format!(
+                "INSERT INTO {}
                 (topic_id, base_offset, record_count, object_key, digest, size_bytes,
                  producer_id, producer_epoch, base_sequence)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                self.batch_table()
+            ),
             &[
                 &id,
                 &base,
@@ -228,7 +323,11 @@ impl Catalog {
         )
         .map_err(storage_error)?;
         tx.execute(
-            "UPDATE kafka_diskless.topics SET next_offset = $2 WHERE id = $1",
+            if self.child.is_some() {
+                "UPDATE kafka_diskless.branches SET next_offset = $2 WHERE topic_id = $1"
+            } else {
+                "UPDATE kafka_diskless.topics SET next_offset = $2 WHERE id = $1"
+            },
             &[&id, &end],
         )
         .map_err(storage_error)?;
@@ -237,28 +336,12 @@ impl Catalog {
     }
 
     pub fn end(&self, name: &str) -> Result<i64, i16> {
-        Ok(self
-            .connection()?
-            .query_opt(
-                "SELECT next_offset FROM kafka_diskless.topics WHERE name = $1",
-                &[&name],
-            )
-            .map_err(storage_error)?
-            .ok_or(UNKNOWN_PARTITION)?
-            .get(0))
+        Ok(self.head(&mut *self.connection()?, name, false)?.1)
     }
 
     pub fn refs(&self, name: &str, from: i64, max_bytes: usize) -> Result<(i64, Vec<Stored>), i16> {
         let mut client = self.connection()?;
-        let topic = client
-            .query_opt(
-                "SELECT id, next_offset FROM kafka_diskless.topics WHERE name = $1",
-                &[&name],
-            )
-            .map_err(storage_error)?
-            .ok_or(UNKNOWN_PARTITION)?;
-        let id: Uuid = topic.get(0);
-        let end: i64 = topic.get(1);
+        let (id, end) = self.head(&mut *client, name, false)?;
         if !(0..=end).contains(&from) {
             return Err(ResponseError::OffsetOutOfRange.code());
         }
@@ -267,23 +350,29 @@ impl Catalog {
             return Ok((end, result));
         }
         // References never change. Pin the visible end before paging to exclude later commits.
+        let (table, source, _) = self.source_at(id, from, end);
         let mut base: i64 = client
             .query_opt(
-                "SELECT base_offset FROM kafka_diskless.batches
-             WHERE topic_id = $1 AND base_offset <= $2 ORDER BY base_offset DESC LIMIT 1",
-                &[&id, &from],
+                &format!(
+                    "SELECT base_offset FROM {table}
+                     WHERE topic_id = $1 AND base_offset <= $2 ORDER BY base_offset DESC LIMIT 1"
+                ),
+                &[&source, &from],
             )
             .map_err(storage_error)?
             .ok_or(STORAGE_ERROR)?
             .get(0);
         let mut remaining = max_bytes;
         while base < end && remaining > 0 {
+            let (table, source, limit) = self.source_at(id, base, end);
             let rows = client
                 .query(
-                    "SELECT base_offset, record_count, object_key, digest, size_bytes
-                 FROM kafka_diskless.batches WHERE topic_id = $1 AND base_offset >= $2
-                 AND base_offset < $3 ORDER BY base_offset LIMIT 64",
-                    &[&id, &base, &end],
+                    &format!(
+                        "SELECT base_offset, record_count, object_key, digest, size_bytes
+                         FROM {table} WHERE topic_id = $1 AND base_offset >= $2
+                         AND base_offset < $3 ORDER BY base_offset LIMIT 64"
+                    ),
+                    &[&source, &base, &limit],
                 )
                 .map_err(storage_error)?;
             if rows.is_empty() {
@@ -309,63 +398,78 @@ impl Catalog {
                 remaining = remaining.saturating_sub(size as usize);
                 base = base
                     .checked_add(i64::from(row.get::<_, i32>(1)))
+                    .filter(|next| *next <= limit)
                     .ok_or(STORAGE_ERROR)?;
             }
         }
         Ok((end, result))
     }
-}
 
-// Called with the partition locked. The committed references double as the producer
-// state, so the high watermark and the retry answer always advance in the same commit.
-fn previous_offset(
-    tx: &mut Transaction<'_>,
-    topic: Uuid,
-    batch: &BatchRef,
-) -> Result<Option<i64>, i16> {
-    let producer = tx
-        .query_opt(
-            "SELECT epoch FROM kafka_diskless.producers WHERE id = $1 FOR SHARE",
-            &[&batch.producer_id],
-        )
-        .map_err(storage_error)?
-        .ok_or(ResponseError::UnknownProducerId.code())?;
-    if producer.get::<_, i16>(0) != batch.epoch {
-        return Err(ResponseError::InvalidProducerEpoch.code());
-    }
-    let history = tx
-        .query(
-            "SELECT base_sequence, record_count, digest, base_offset FROM kafka_diskless.batches
-         WHERE topic_id = $1 AND producer_id = $2 AND producer_epoch = $3
-         ORDER BY base_offset DESC LIMIT 5",
-            &[&topic, &batch.producer_id, &batch.epoch],
-        )
-        .map_err(storage_error)?;
-    let expected = history.first().map_or(0, |row| {
-        // Kafka sequence numbers range from 0 through i32::MAX, inclusive.
-        let sequence = row.get::<_, i32>(0) as u32;
-        let count = row.get::<_, i32>(1) as u32;
-        ((sequence + count) & i32::MAX as u32) as i32
-    });
-    if batch.sequence == expected {
-        return Ok(None);
-    }
-    for row in history {
-        if row.get::<_, i32>(0) == batch.sequence
-            && row.get::<_, i32>(1) == batch.count
-            && row.get::<_, &[u8]>(2) == batch.digest
-        {
-            return Ok(Some(row.get(3)));
+    // Called with the partition locked. The committed references double as the producer
+    // state, so the high watermark and the retry answer always advance in the same commit.
+    fn previous_offset(
+        &self,
+        tx: &mut Transaction<'_>,
+        topic: Uuid,
+        batch: &BatchRef,
+    ) -> Result<Option<i64>, i16> {
+        let producer = if let Some(child) = &self.child {
+            tx.query_opt(
+                "SELECT epoch FROM kafka_diskless.branch_producers
+                 WHERE id = $1 AND cluster_id = $2 FOR SHARE",
+                &[&batch.producer_id, &child.cluster_id],
+            )
+        } else {
+            tx.query_opt(
+                "SELECT epoch FROM kafka_diskless.producers WHERE id = $1 FOR SHARE",
+                &[&batch.producer_id],
+            )
+        };
+        let producer = producer
+            .map_err(storage_error)?
+            .ok_or(ResponseError::UnknownProducerId.code())?;
+        if producer.get::<_, i16>(0) != batch.epoch {
+            return Err(ResponseError::InvalidProducerEpoch.code());
         }
+        let history = tx
+            .query(
+                &format!(
+                    "SELECT base_sequence, record_count, digest, base_offset FROM {}
+                     WHERE topic_id = $1 AND producer_id = $2 AND producer_epoch = $3
+                     ORDER BY base_offset DESC LIMIT 5",
+                    self.batch_table()
+                ),
+                &[&topic, &batch.producer_id, &batch.epoch],
+            )
+            .map_err(storage_error)?;
+        let expected = history.first().map_or(0, |row| {
+            // Kafka sequence numbers range from 0 through i32::MAX, inclusive.
+            let sequence = row.get::<_, i32>(0) as u32;
+            let count = row.get::<_, i32>(1) as u32;
+            ((sequence + count) & i32::MAX as u32) as i32
+        });
+        if batch.sequence == expected {
+            return Ok(None);
+        }
+        for row in history {
+            if row.get::<_, i32>(0) == batch.sequence
+                && row.get::<_, i32>(1) == batch.count
+                && row.get::<_, &[u8]>(2) == batch.digest
+            {
+                return Ok(Some(row.get(3)));
+            }
+        }
+        Err(SEQUENCE_ERROR)
     }
-    Err(SEQUENCE_ERROR)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kafka_rust_core::branch::create_branch;
     use std::sync::Barrier;
     use std::thread;
+    use std::time::Duration;
 
     fn batch(producer_id: i64, sequence: i32, count: i32, digest: u8) -> BatchRef {
         BatchRef {
@@ -377,6 +481,102 @@ mod tests {
             epoch: 0,
             sequence,
         }
+    }
+
+    #[test]
+    #[ignore = "set KAFKA_DISKLESS_TEST_DATABASE_URL to a disposable PostgreSQL database"]
+    fn fork_shares_exactly_its_committed_prefix() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let store = "catalog-integration-test";
+        let open = |branch: &str| Catalog::open_branch(&url, store, branch).unwrap();
+        let root = open(ROOT);
+        let name = Uuid::new_v4().to_string();
+        let branch = Uuid::new_v4().to_string();
+        let root_topic = root.create(&name, false).unwrap();
+        let (root_pid, _) = root.init_producer().unwrap();
+        assert_eq!(root.publish(&name, &batch(root_pid, 0, 3, 1)), Ok(0));
+
+        assert!(Catalog::open_branch(&url, store, &branch).is_err());
+        assert_eq!(
+            create_branch(&url, &branch, ROOT, &name)
+                .unwrap()
+                .fork_offset,
+            3
+        );
+        assert_eq!(
+            create_branch(&url, &branch, ROOT, &name)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            create_branch(&url, "nested", &branch, &name)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            create_branch(&url, &branch, ROOT, "unknown/root/topic")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let child = open(&branch);
+        let topics = child.topics().unwrap();
+        assert_eq!(topics.len(), 1);
+        assert_eq!(topics[0].name, name);
+        assert_ne!(topics[0].id, root_topic.id);
+        let child_topic = topics[0].id;
+        let child_cluster = child.cluster_id.clone();
+        assert_ne!(child_cluster, root.cluster_id);
+        assert_eq!(
+            child.create(&name, false).unwrap_err(),
+            ResponseError::TopicAlreadyExists.code()
+        );
+        assert_eq!(
+            child.create("other-topic", true).unwrap_err(),
+            ResponseError::PolicyViolation.code()
+        );
+        let copied: i64 = child
+            .connection()
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM kafka_diskless.branch_batches WHERE topic_id = $1",
+                &[&child_topic],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(copied, 0);
+        assert_eq!(root.publish(&name, &batch(root_pid, 3, 3, 2)), Ok(3));
+        assert_eq!(child.end(&name), Ok(3));
+        let (child_pid, _) = child.init_producer().unwrap();
+        assert_eq!(
+            child.publish(&name, &batch(root_pid, 0, 1, 3)),
+            Err(ResponseError::UnknownProducerId.code())
+        );
+        assert_eq!(
+            root.publish(&name, &batch(child_pid, 0, 1, 4)),
+            Err(ResponseError::UnknownProducerId.code())
+        );
+        assert_eq!(child.publish(&name, &batch(child_pid, 0, 2, 5)), Ok(3));
+        drop(child);
+
+        let reopened = open(&branch);
+        assert_eq!(reopened.cluster_id, child_cluster);
+        assert_eq!(reopened.topics().unwrap()[0].id, child_topic);
+        assert_eq!(reopened.publish(&name, &batch(child_pid, 0, 2, 5)), Ok(3));
+        let (end, rows) = reopened.refs(&name, 1, 200).unwrap();
+        assert_eq!(end, 5);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.base, r.digest[0]))
+                .collect::<Vec<_>>(),
+            [(0, 1), (3, 5)]
+        );
+        assert_eq!(reopened.refs(&name, 3, 1).unwrap().1[0].digest, [5; 32]);
+        assert_eq!(reopened.refs(&name, 0, 150).unwrap().1.len(), 1);
+        assert_eq!(root.refs(&name, 3, 1).unwrap().1[0].digest, [2; 32]);
     }
 
     #[test]

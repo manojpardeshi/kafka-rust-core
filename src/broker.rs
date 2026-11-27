@@ -297,8 +297,8 @@ impl Broker {
         })
     }
 
-    pub fn open_diskless(host: String, port: i32) -> io::Result<Self> {
-        let store = crate::diskless::Diskless::open()?;
+    pub fn open_diskless(host: String, port: i32, branch: &str) -> io::Result<Self> {
+        let store = crate::diskless::Diskless::open(branch)?;
         Ok(Self {
             cluster_id: store.cluster_id().to_owned(),
             nodes: vec![Node { id: 1, host, port }],

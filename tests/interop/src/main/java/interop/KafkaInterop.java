@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import org.apache.kafka.clients.admin.Admin;
@@ -50,6 +51,10 @@ public final class KafkaInterop {
         }
         if (phase.startsWith("crash-")) {
             CrashInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
+            return;
+        }
+        if (phase.startsWith("branch-")) {
+            BranchInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
         List<TopicPartition> partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
@@ -138,11 +143,15 @@ public final class KafkaInterop {
     }
 
     static KafkaProducer<String, byte[]> producer(String bootstrap) {
+        return producer(bootstrap, false);
+    }
+
+    static KafkaProducer<String, byte[]> producer(String bootstrap, boolean idempotent) {
         return new KafkaProducer<>(Map.of(
                 "bootstrap.servers", bootstrap,
                 "acks", "all",
                 "compression.type", "none",
-                "enable.idempotence", false,
+                "enable.idempotence", idempotent,
                 "linger.ms", 0,
                 "max.block.ms", TIMEOUT.toMillis()), new StringSerializer(), new ByteArraySerializer());
     }
@@ -195,6 +204,13 @@ public final class KafkaInterop {
     static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
                         Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end,
                         Consumer<ConsumerRecord<String, byte[]>> check) {
+        consumeExpected(consumer, partitions, beginning, end, KafkaInterop::record, check);
+    }
+
+    static void consumeExpected(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
+                                Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end,
+                                BiFunction<TopicPartition, Long, ProducerRecord<String, byte[]>> expected,
+                                Consumer<ConsumerRecord<String, byte[]>> check) {
         Map<TopicPartition, Long> next = new HashMap<>(beginning);
         beginning.forEach(consumer::seek);
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
@@ -204,7 +220,7 @@ public final class KafkaInterop {
                 for (ConsumerRecord<String, byte[]> record : records.records(partition)) {
                     long offset = next.get(partition);
                     require(offset < end.get(partition), "Unexpected extra record at " + partition + "@" + offset);
-                    checkRecord(record, partition, offset);
+                    checkRecord(record, partition, offset, expected.apply(partition, offset));
                     check.accept(record);
                     next.put(partition, offset + 1);
                 }
@@ -213,16 +229,17 @@ public final class KafkaInterop {
         require(next.equals(end), "Timed out consuming records, expected next offsets " + end + ", got " + next);
     }
 
-    private static void checkRecord(ConsumerRecord<String, byte[]> record, TopicPartition partition, long offset) {
+    private static void checkRecord(ConsumerRecord<String, byte[]> record, TopicPartition partition, long offset,
+                                    ProducerRecord<String, byte[]> expected) {
         String id = partition + "@" + offset;
         require(record.offset() == offset, "Expected offset " + id + ", got " + record.offset());
-        require(key(partition, offset).equals(record.key()), "Key mismatch at " + id);
-        require(Arrays.equals(value(partition, offset), record.value()), "Value mismatch at " + id);
+        require(expected.key().equals(record.key()), "Key mismatch at " + id);
+        require(Arrays.equals(expected.value(), record.value()), "Value mismatch at " + id);
         Iterator<Header> actualHeaders = record.headers().iterator();
-        for (Header expected : headers(partition, offset)) {
+        for (Header expectedHeader : expected.headers()) {
             require(actualHeaders.hasNext(), "Missing header at " + id);
             Header actual = actualHeaders.next();
-            require(expected.key().equals(actual.key()) && Arrays.equals(expected.value(), actual.value()),
+            require(expectedHeader.key().equals(actual.key()) && Arrays.equals(expectedHeader.value(), actual.value()),
                     "Header mismatch at " + id);
         }
         require(!actualHeaders.hasNext(), "Unexpected extra header at " + id);

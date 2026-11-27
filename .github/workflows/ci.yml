@@ -62,3 +62,5 @@ jobs:
           cargo test --locked --all-features diskless:: -- --include-ignored
       - name: Verify both diskless crash windows with a stock idempotent producer
         run: tests/interop/diskless-crash.sh
+      - name: Verify a writable fork, its Azurite trace and recovery of both endpoints
+        run: tests/interop/writable-branch.sh
