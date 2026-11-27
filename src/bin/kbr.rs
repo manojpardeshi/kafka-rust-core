@@ -1,17 +1,37 @@
-use std::{env, process::ExitCode};
+use std::{env, process::ExitCode, time::SystemTime};
 
-use kafka_rust_core::branch::create_branch;
+use chrono::DateTime;
+use kafka_rust_core::{
+    LICENSE_TEXT,
+    branch::{create_branch, create_branch_at},
+};
 
 const HELP: &str = "\
-Usage: kbr branch create NAME --from PARENT --topic TOPIC
+Usage: kbr branch create NAME --from PARENT --topic TOPIC [--at RFC3339]
+       kbr --license
 
-Create a branch at the parent topic's current end offset.
+Create a branch at the parent topic's current end offset, or at a timestamp with --at.
+The timestamp requires a timezone, such as 2026-11-27T18:00:00Z.
+Fractional seconds are rounded down to microsecond precision.
 Set KAFKA_POSTGRES_URL to the broker's PostgreSQL connection URL.";
 
 struct CreateArgs<'a> {
     name: &'a str,
     parent: &'a str,
     topic: &'a str,
+    at: Option<SystemTime>,
+}
+
+fn parse_timestamp(value: &str) -> Result<SystemTime, String> {
+    let invalid = || format!("invalid RFC3339 timestamp '{value}' for '--at'");
+    if !value.is_ascii() || !matches!(value.as_bytes().get(10), Some(b'T' | b't')) {
+        return Err(invalid());
+    }
+    let timestamp = DateTime::parse_from_rfc3339(value).map_err(|_| invalid())?;
+    if timestamp.timestamp_subsec_nanos() >= 1_000_000_000 {
+        return Err("'--at' does not support leap seconds".to_owned());
+    }
+    Ok(timestamp.into())
 }
 
 fn parse_create_args<'a>(args: &[&'a str]) -> Result<CreateArgs<'a>, String> {
@@ -22,11 +42,13 @@ fn parse_create_args<'a>(args: &[&'a str]) -> Result<CreateArgs<'a>, String> {
         .ok_or_else(|| "missing branch name after 'branch create'".to_owned())?;
     let mut parent = None;
     let mut topic = None;
+    let mut at = None;
 
     while let Some(flag) = args.next() {
         let destination = match flag {
             "--from" => &mut parent,
             "--topic" => &mut topic,
+            "--at" => &mut at,
             _ => return Err(format!("unexpected argument '{flag}'")),
         };
         if destination.is_some() {
@@ -43,6 +65,7 @@ fn parse_create_args<'a>(args: &[&'a str]) -> Result<CreateArgs<'a>, String> {
         name,
         parent: parent.ok_or_else(|| "missing required option '--from PARENT'".to_owned())?,
         topic: topic.ok_or_else(|| "missing required option '--topic TOPIC'".to_owned())?,
+        at: at.map(parse_timestamp).transpose()?,
     })
 }
 
@@ -56,6 +79,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if args == ["--license"] {
+        print!("{LICENSE_TEXT}");
+        return ExitCode::SUCCESS;
+    }
     if matches!(
         args.as_slice(),
         [] | ["-h" | "--help"]
@@ -85,7 +112,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match create_branch(&url, args.name, args.parent, args.topic) {
+    let result = match args.at {
+        Some(at) => create_branch_at(&url, args.name, args.parent, args.topic, at),
+        None => create_branch(&url, args.name, args.parent, args.topic),
+    };
+    match result {
         Ok(branch) => {
             println!(
                 "Created branch '{}' from parent '{}' for topic '{}' at exclusive fork offset {}",
@@ -97,5 +128,90 @@ fn main() -> ExitCode {
             eprintln!("kbr: could not create branch '{}': {error}", args.name);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn create_args_support_an_optional_cutoff_in_any_option_order() {
+        let latest =
+            parse_create_args(&["incident", "--from", "prod", "--topic", "orders"]).unwrap();
+        assert_eq!(
+            (latest.name, latest.parent, latest.topic, latest.at),
+            ("incident", "prod", "orders", None)
+        );
+
+        let historical = parse_create_args(&[
+            "incident",
+            "--topic",
+            "orders",
+            "--at",
+            "1970-01-01T05:30:00.000001Z",
+            "--from",
+            "prod",
+        ])
+        .unwrap();
+        assert_eq!(
+            historical.at,
+            Some(UNIX_EPOCH + Duration::from_secs(19_800) + Duration::from_micros(1))
+        );
+    }
+
+    #[test]
+    fn cutoff_applies_timezone_and_preserves_fractional_seconds() {
+        assert_eq!(
+            parse_timestamp("1970-01-01T05:30:00.123456900999+05:30").unwrap(),
+            UNIX_EPOCH + Duration::from_nanos(123_456_900)
+        );
+        assert_eq!(
+            parse_timestamp("1969-12-31t23:59:59.9999999z").unwrap(),
+            UNIX_EPOCH - Duration::from_nanos(100)
+        );
+        assert_eq!(
+            parse_timestamp("1969-12-31T19:00:00-05:00").unwrap(),
+            UNIX_EPOCH
+        );
+    }
+
+    #[test]
+    fn cutoff_rejects_invalid_or_unrepresentable_timestamps() {
+        for value in [
+            "2026-11-27",
+            "2026-11-27T18:00:00",
+            "2026-11-27 18:00:00Z",
+            "2026-11-27T18:00:00+0000",
+            "2026-11-27T18:00:00−01:00",
+            "2026-11-27T18:00:00+24:00",
+            "2026-11-27T18:00:00.Z",
+            "2026-11-27T18:00:00Z ",
+            "2026-02-29T18:00:00Z",
+            "2016-12-31T23:59:60Z",
+        ] {
+            assert!(parse_timestamp(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn create_args_reject_a_missing_or_repeated_cutoff() {
+        let mut args = vec!["incident", "--from", "prod", "--topic", "orders", "--at"];
+        assert_eq!(
+            parse_create_args(&args).err().as_deref(),
+            Some("'--at' requires a value")
+        );
+        args.extend(["2026-11-27T18:00:00Z", "--at", "2026-11-26T18:00:00Z"]);
+        assert_eq!(
+            parse_create_args(&args).err().as_deref(),
+            Some("'--at' may only be supplied once")
+        );
+    }
+
+    #[test]
+    fn create_args_keep_at_valid_as_an_identifier() {
+        let args = parse_create_args(&["--at", "--from", "prod", "--topic", "--at"]).unwrap();
+        assert_eq!((args.name, args.topic, args.at), ("--at", "--at", None));
     }
 }

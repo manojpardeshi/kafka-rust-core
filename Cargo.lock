@@ -771,6 +771,7 @@ name = "kafka-rust-core"
 version = "0.3.0-dev.1"
 dependencies = [
  "bytes",
+ "chrono",
  "crc32c",
  "fs2",
  "kafka-protocol",

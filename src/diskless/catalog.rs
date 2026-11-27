@@ -3,7 +3,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use kafka_protocol::error::ResponseError;
 use kafka_rust_core::branch::ROOT;
-use kafka_rust_core::catalog_db::{config, connect, database_error, prepare_schema};
+use kafka_rust_core::catalog_db::{
+    config, connect, database_error, prepare_schema, recover_root_history, seal_root,
+};
 use postgres::types::ToSql;
 use postgres::{Client, Config, GenericClient, Transaction};
 use uuid::Uuid;
@@ -122,6 +124,7 @@ impl Catalog {
             Some(Child::load(&mut tx, branch)?)
         };
         tx.commit().map_err(database_error)?;
+        recover_root_history(&mut client)?;
         Ok(Self {
             cluster_id: child
                 .as_ref()
@@ -208,6 +211,9 @@ impl Catalog {
                 .map_err(storage_error)?
                 == 0
         };
+        if !validate_only && !exists {
+            seal_root(&mut client, topic.id).map_err(storage_error)?;
+        }
         if exists {
             Err(ResponseError::TopicAlreadyExists.code())
         } else {
@@ -332,6 +338,9 @@ impl Catalog {
         )
         .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
+        if self.child.is_none() {
+            seal_root(&mut client, id).map_err(storage_error)?;
+        }
         Ok(base)
     }
 

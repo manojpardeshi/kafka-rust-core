@@ -13,9 +13,14 @@ parent_endpoint=127.0.0.1:$base
 child_endpoint=127.0.0.1:$((base + 1))
 checkpoint="$work/client.properties"
 pids=()
+writer=
 
 cleanup() {
   local status=$? pid
+  if [[ -n $writer ]]; then
+    touch "$checkpoint.stop"
+    wait "$writer" || true
+  fi
   for pid in "${pids[@]:-}"; do
     [[ -z $pid ]] || kill "$pid" 2>/dev/null || true
   done
@@ -59,6 +64,27 @@ trace() {
 cargo build --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --locked --bins
 start prod "$parent_endpoint" original
 trace >"$work/initial"
+if [[ ${1:-} == --at ]]; then
+  "$here/run.sh" pit-write "$parent_endpoint" "$topic" "$checkpoint" >"$work/producer.log" 2>&1 &
+  writer=$!
+  for ((i=0; i<600; i++)); do
+    [[ ! -f $checkpoint.ready ]] || break
+    kill -0 "$writer"
+    sleep .1
+  done
+  test -f "$checkpoint.ready"
+  mv "$work/initial" "$work/trace.initial"
+  python3 "$here/pit-proof.py" fork "$topic" "$branch" "$work" --kbr "$root/target/debug/kbr"
+  touch "$checkpoint.stop"
+  wait "$writer"
+  writer=
+  trace >"$work/trace.final"
+  python3 "$here/pit-proof.py" prove "$topic" "$branch" "$work"
+  cp "$work/expected" "$checkpoint.expected"
+  start "$branch" "$child_endpoint" original
+  "$here/run.sh" pit-audit "$parent_endpoint,$child_endpoint" "$topic" "$checkpoint"
+  exit
+fi
 "$here/run.sh" branch-seed "$parent_endpoint" "$topic" "$checkpoint"
 trace >"$work/before"
 initial_lines=$(wc -l <"$work/initial")

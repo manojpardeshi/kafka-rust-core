@@ -41,9 +41,13 @@ impl Settings {
         let mut segment_bytes = None;
         let mut args = env::args().skip(1);
         while let Some(option) = args.next() {
+            if option == "--license" {
+                print!("{}", kafka_rust_core::LICENSE_TEXT);
+                return Ok(None);
+            }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]"
+                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       kafka-broker --license"
                 );
                 return Ok(None);
             }

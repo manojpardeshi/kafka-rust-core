@@ -57,6 +57,10 @@ public final class KafkaInterop {
             BranchInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
+        if (phase.startsWith("pit-")) {
+            PitInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
+            return;
+        }
         List<TopicPartition> partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
         switch (phase) {
             case "write" -> write(bootstrap, topic, checkpoint, partitions);
@@ -233,6 +237,7 @@ public final class KafkaInterop {
                                     ProducerRecord<String, byte[]> expected) {
         String id = partition + "@" + offset;
         require(record.offset() == offset, "Expected offset " + id + ", got " + record.offset());
+        require(expected.timestamp() == null || expected.timestamp() == record.timestamp(), "Timestamp mismatch at " + id);
         require(expected.key().equals(record.key()), "Key mismatch at " + id);
         require(Arrays.equals(expected.value(), record.value()), "Value mismatch at " + id);
         Iterator<Header> actualHeaders = record.headers().iterator();
