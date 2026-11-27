@@ -66,6 +66,9 @@ BEGIN
     FOR pending IN SELECT end_offset, publication_xid FROM kafka_diskless.root_checkpoints
         WHERE topic_id = topic AND publication_xid IS NOT NULL ORDER BY end_offset
     LOOP
+        IF pending.publication_xid = pg_current_xact_id_if_assigned() THEN
+            RAISE EXCEPTION 'cannot seal an uncommitted root publication';
+        END IF;
         -- Commit timestamp lookup takes a 32-bit xid. Never mistake a reused
         -- xid from a later epoch for the transaction that published this end.
         observed := CASE WHEN next_xid - pending.publication_xid::text::numeric

@@ -33,7 +33,9 @@ pub fn create_branch_at(
         Ok(d) => (d, false),
         Err(e) => (e.duration(), true),
     };
-    if distance.as_secs() > 253_402_300_799 {
+    if (before_epoch && distance > Duration::from_secs(62_135_596_800))
+        || (!before_epoch && distance.as_secs() > 253_402_300_799)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "UTC instant is outside supported range",

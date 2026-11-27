@@ -52,6 +52,7 @@ pub mod catalog_db {
         }
         Ok(())
     }
+
     /// Persist actual commit timestamps promptly. This separate transaction is
     /// intentionally replayable after loss of the writer or its connection.
     pub fn seal_root(client: &mut Client, topic: Uuid) -> Result<(), postgres::Error> {

@@ -85,6 +85,17 @@ fn storage_error(err: postgres::Error) -> i16 {
     STORAGE_ERROR
 }
 
+// Publication is already durable when this runs. Preserve its acknowledgement
+// if timestamp sealing loses its connection; the pending xid is recoverable.
+fn seal_committed_root(client: &mut Client, topic: Uuid) {
+    if let Err(err) = seal_root(client, topic) {
+        eprintln!(
+            "diskless checkpoint sealing deferred: {}",
+            database_error(err)
+        );
+    }
+}
+
 fn cluster_id(row: postgres::Row, store_identity: &str) -> io::Result<String> {
     if row.get::<_, i16>(0) != 1 {
         return Err(io::Error::other("unsupported diskless catalog version"));
@@ -212,7 +223,7 @@ impl Catalog {
                 == 0
         };
         if !validate_only && !exists {
-            seal_root(&mut client, topic.id).map_err(storage_error)?;
+            seal_committed_root(&mut client, topic.id);
         }
         if exists {
             Err(ResponseError::TopicAlreadyExists.code())
@@ -298,6 +309,9 @@ impl Catalog {
             0.. if batch.epoch >= 0 && batch.sequence >= 0 => {
                 if let Some(previous) = self.previous_offset(&mut tx, id, batch)? {
                     tx.commit().map_err(storage_error)?;
+                    if self.child.is_none() {
+                        seal_committed_root(&mut client, id);
+                    }
                     return Ok(previous);
                 }
                 Some(batch.producer_id)
@@ -339,7 +353,7 @@ impl Catalog {
         .map_err(storage_error)?;
         tx.commit().map_err(storage_error)?;
         if self.child.is_none() {
-            seal_root(&mut client, id).map_err(storage_error)?;
+            seal_committed_root(&mut client, id);
         }
         Ok(base)
     }
@@ -475,10 +489,10 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kafka_rust_core::branch::create_branch;
+    use kafka_rust_core::branch::{create_branch, create_branch_at};
     use std::sync::Barrier;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     fn batch(producer_id: i64, sequence: i32, count: i32, digest: u8) -> BatchRef {
         BatchRef {
@@ -489,6 +503,172 @@ mod tests {
             producer_id,
             epoch: 0,
             sequence,
+        }
+    }
+
+    #[test]
+    #[ignore = "requires disposable PostgreSQL with track_commit_timestamp=on"]
+    fn historical_fork_uses_commit_time_even_when_writer_was_already_publishing() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let root = Catalog::open(&url, "catalog-integration-test").unwrap();
+        let name = Uuid::new_v4().to_string();
+        let topic = root.create(&name, false).unwrap();
+        let mut observer = connect(&config(&url).unwrap()).unwrap();
+        let created: SystemTime = observer.query_one(
+            "SELECT committed_at FROM kafka_diskless.root_checkpoints WHERE topic_id = $1 AND end_offset = 0",
+            &[&topic.id],
+        ).unwrap().get(0);
+        let at = |time| create_branch_at(&url, &Uuid::new_v4().to_string(), ROOT, &name, time);
+        assert_eq!(
+            at(created - Duration::from_nanos(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(at(created).unwrap().fork_offset, 0);
+        assert_eq!(
+            at(created + Duration::from_secs(86_400))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let (pid, _) = root.init_producer().unwrap();
+        let batch = batch(pid, 0, 3, 70);
+        assert_eq!(root.publish(&name, &batch), Ok(0));
+        assert_eq!(root.publish(&name, &batch), Ok(0));
+        let first_commit: SystemTime = observer.query_one(
+            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE topic_id = $1",
+            &[&topic.id],
+        ).unwrap().get(0);
+        assert_eq!(at(first_commit).unwrap().fork_offset, 3);
+
+        // Stage a complete four-record manifest and head under the publication
+        // lock, then sample the DB clock while both are still uncommitted.
+        let mut publication = observer.transaction().unwrap();
+        publication.execute(
+            "INSERT INTO kafka_diskless.batches (topic_id, base_offset, record_count, object_key, digest, size_bytes)
+             VALUES ($1, 3, 4, 'staged', $2, 100)", &[&topic.id, &&[71u8; 32][..]],
+        ).unwrap();
+        publication
+            .execute(
+                "UPDATE kafka_diskless.topics SET next_offset = 7 WHERE id = $1",
+                &[&topic.id],
+            )
+            .unwrap();
+        let cutoff = publication
+            .query_one("SELECT clock_timestamp(), pg_backend_pid()", &[])
+            .unwrap();
+        let point: SystemTime = cutoff.get(0);
+        thread::scope(|scope| {
+            let fork = scope.spawn(|| at(point));
+            wait_for_waiter(&mut publication, cutoff.get(1));
+            publication.commit().unwrap();
+            assert_eq!(fork.join().unwrap().unwrap().fork_offset, 3);
+        });
+        let second_commit: SystemTime = observer.query_one(
+            "SELECT pg_xact_commit_timestamp(xmin) FROM kafka_diskless.batches WHERE topic_id = $1 AND base_offset = 3",
+            &[&topic.id],
+        ).unwrap().get(0);
+        assert!(second_commit > point);
+        assert_eq!(
+            at(second_commit - Duration::from_nanos(1))
+                .unwrap()
+                .fork_offset,
+            3
+        );
+        assert_eq!(at(second_commit).unwrap().fork_offset, 7);
+        let mut aborted = observer.transaction().unwrap();
+        aborted
+            .execute(
+                "UPDATE kafka_diskless.topics SET next_offset = 100 WHERE id = $1",
+                &[&topic.id],
+            )
+            .unwrap();
+        aborted.rollback().unwrap();
+        let rows = observer.query(
+            "SELECT end_offset, committed_at FROM kafka_diskless.root_checkpoints WHERE topic_id = $1 ORDER BY end_offset",
+            &[&topic.id],
+        ).unwrap();
+        let history: Vec<(i64, SystemTime)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+        assert_eq!(
+            history,
+            [(0, created), (3, first_commit), (7, second_commit)]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires disposable PostgreSQL with track_commit_timestamp=on"]
+    fn gaps_require_a_new_floor_and_clock_regressions_fail_closed() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let store = "catalog-integration-test";
+        let root = Catalog::open(&url, store).unwrap();
+        let name = Uuid::new_v4().to_string();
+        let topic = root.create(&name, false).unwrap();
+        let (pid, _) = root.init_producer().unwrap();
+        let item = batch(pid, 0, 2, 8);
+        assert_eq!(root.publish(&name, &item), Ok(0));
+        let mut observer = connect(&config(&url).unwrap()).unwrap();
+        let now = |c: &mut Client| {
+            c.query_one("SELECT clock_timestamp()", &[])
+                .unwrap()
+                .get::<_, SystemTime>(0)
+        };
+        let before_gap = now(&mut observer);
+        // Simulate a crash followed by xid reuse. A 32-bit cast alone would
+        // now resolve to an unrelated transaction with the same low bits.
+        observer
+            .execute(
+                "UPDATE kafka_diskless.root_checkpoints SET publication_xid =
+             ((pg_current_xact_id()::text::numeric + 4294967296)::text)::xid8, committed_at = NULL
+             WHERE topic_id = $1 AND end_offset = 2",
+                &[&topic.id],
+            )
+            .unwrap();
+        let at = |time| create_branch_at(&url, &Uuid::new_v4().to_string(), ROOT, &name, time);
+        assert_eq!(
+            at(before_gap).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let recovered = Catalog::open(&url, store).unwrap();
+        assert_eq!(
+            at(before_gap).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(at(now(&mut observer)).unwrap().fork_offset, 2);
+        assert_eq!(recovered.publish(&name, &item), Ok(0));
+        observer.execute(
+            "UPDATE kafka_diskless.root_checkpoints SET committed_at = clock_timestamp() + interval '1 day'
+             WHERE topic_id = $1 AND end_offset = 2", &[&topic.id],
+        ).unwrap();
+        assert_eq!(recovered.publish(&name, &batch(pid, 2, 1, 9)), Ok(2));
+        assert_eq!(
+            at(now(&mut observer)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            create_branch(&url, &Uuid::new_v4().to_string(), ROOT, &name)
+                .unwrap()
+                .fork_offset,
+            3
+        );
+    }
+    fn wait_for_waiter(tx: &mut Transaction<'_>, blocker: i32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let waiting: bool = tx
+                .query_one(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .unwrap()
+                .get(0);
+            if waiting {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no session waiting on {blocker}"
+            );
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -516,28 +696,6 @@ mod tests {
             .query_one("SELECT pg_backend_pid()", &[])
             .unwrap()
             .get(0);
-        let wait_for_waiter = |tx: &mut Transaction<'_>, blocker: i32| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            loop {
-                let waiting: bool = tx
-                    .query_one(
-                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-                     AND $1 = ANY(pg_blocking_pids(pid)))",
-                        &[&blocker],
-                    )
-                    .unwrap()
-                    .get(0);
-                if waiting {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "no session waiting on {blocker}"
-                );
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-
         thread::scope(|scope| {
             // Hold the producer lock to stop publish after it has locked the partition.
             let mut lock = lock_client.transaction().unwrap();
