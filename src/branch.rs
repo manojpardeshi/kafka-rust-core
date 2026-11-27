@@ -98,7 +98,8 @@ fn fork(
     }
     let cluster = tx
         .query_opt(
-            "SELECT version, to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL
+            "SELECT version, to_regclass('kafka_diskless.branches') IS NOT NULL,
+                 to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL
          FROM kafka_diskless.cluster WHERE singleton",
             &[],
         )
@@ -108,7 +109,10 @@ fn fork(
         return Err(io::Error::other("unsupported diskless catalog version"));
     }
     // Upgrade a v1 catalog even when its broker is offline.
-    if !cluster.get::<_, bool>(1) {
+    if !cluster.get::<_, bool>(1) || (at.is_some() && !cluster.get::<_, bool>(2)) {
+        // Release the catalog probe's relation locks before taking the DDL lock.
+        tx.commit().map_err(database_error)?;
+        tx = client.transaction().map_err(database_error)?;
         prepare_schema(&mut tx)?;
         tx.commit().map_err(database_error)?;
         crate::catalog_db::recover_root_history(&mut client)?;
@@ -190,10 +194,15 @@ fn historical_offset(
         ));
     }
     tx.query_opt(
-        "SELECT end_offset FROM kafka_diskless.root_checkpoints
-          WHERE topic_id = $1 AND committed_at <= $2
-            AND end_offset >= (SELECT max(end_offset) FROM kafka_diskless.root_checkpoints
-                                WHERE topic_id = $1 AND starts_history)
+        "WITH retained AS (
+             SELECT committed_at FROM kafka_diskless.root_checkpoints
+              WHERE topic_id = $1 AND committed_at IS NOT NULL
+                AND end_offset >= (SELECT max(end_offset) FROM kafka_diskless.root_checkpoints
+                                    WHERE topic_id = $1 AND starts_history)
+              ORDER BY end_offset LIMIT 1
+         )
+         SELECT end_offset FROM kafka_diskless.root_checkpoints
+          WHERE topic_id = $1 AND committed_at BETWEEN (SELECT committed_at FROM retained) AND $2
           ORDER BY committed_at DESC, end_offset DESC LIMIT 1",
         &[&id, &at],
     )

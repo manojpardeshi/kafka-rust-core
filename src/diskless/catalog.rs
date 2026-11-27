@@ -540,19 +540,21 @@ mod tests {
         ).unwrap().get(0);
         assert_eq!(at(first_commit).unwrap().fork_offset, 3);
 
-        // Stage a complete four-record manifest and head under the publication
-        // lock, then sample the DB clock while both are still uncommitted.
+        // Stage two manifests in one publication transaction. Their stamps
+        // are equal, and the fork must include either both or neither.
         let mut publication = observer.transaction().unwrap();
-        publication.execute(
-            "INSERT INTO kafka_diskless.batches (topic_id, base_offset, record_count, object_key, digest, size_bytes)
-             VALUES ($1, 3, 4, 'staged', $2, 100)", &[&topic.id, &&[71u8; 32][..]],
-        ).unwrap();
-        publication
-            .execute(
-                "UPDATE kafka_diskless.topics SET next_offset = 7 WHERE id = $1",
-                &[&topic.id],
-            )
-            .unwrap();
+        for (base, count) in [(3i64, 4i32), (7, 2)] {
+            publication.execute(
+                "INSERT INTO kafka_diskless.batches (topic_id, base_offset, record_count, object_key, digest, size_bytes)
+                 VALUES ($1, $2, $3, 'staged', $4, 100)", &[&topic.id, &base, &count, &&[71u8; 32][..]],
+            ).unwrap();
+            publication
+                .execute(
+                    "UPDATE kafka_diskless.topics SET next_offset = $2 WHERE id = $1",
+                    &[&topic.id, &(base + i64::from(count))],
+                )
+                .unwrap();
+        }
         let cutoff = publication
             .query_one("SELECT clock_timestamp(), pg_backend_pid()", &[])
             .unwrap();
@@ -574,7 +576,7 @@ mod tests {
                 .fork_offset,
             3
         );
-        assert_eq!(at(second_commit).unwrap().fork_offset, 7);
+        assert_eq!(at(second_commit).unwrap().fork_offset, 9);
         let mut aborted = observer.transaction().unwrap();
         aborted
             .execute(
@@ -590,7 +592,12 @@ mod tests {
         let history: Vec<(i64, SystemTime)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         assert_eq!(
             history,
-            [(0, created), (3, first_commit), (7, second_commit)]
+            [
+                (0, created),
+                (3, first_commit),
+                (7, second_commit),
+                (9, second_commit)
+            ]
         );
     }
 
@@ -650,6 +657,7 @@ mod tests {
             3
         );
     }
+
     fn wait_for_waiter(tx: &mut Transaction<'_>, blocker: i32) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
