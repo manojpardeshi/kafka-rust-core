@@ -4,7 +4,7 @@
 
 ![Design preview showing production and a replay sharing orders through offset 41, writing different records at 42, and a planned branch deletion.](docs/assets/branch-preview.gif)
 
-On a headless M2 Pro, production and its branch shared the first 42 batches of `orders`. The fork issued **zero object-store requests**. After we killed and restarted both brokers, stock Kafka clients read `order-root` at offset 42 on production and `order-child` at offset 42 on the branch. [Measurements and reproduction](tests/interop/README.md#writable-branch-interoperability)
+In the writable-fork test, production and its branch shared the first 42 batches of `orders`. The fork issued **zero object-store requests**. After we killed and restarted both brokers, stock Kafka clients read `order-root` at offset 42 on production and `order-child` at offset 42 on the branch. [Measurements and reproduction](tests/interop/README.md#writable-branch-interoperability)
 
 The animation also previews branch deletion. Deletion and mirroring are on the [roadmap](ROADMAP.md).
 
@@ -31,7 +31,7 @@ To replay several topics together, repeat `--topic` and supply one RFC 3339 inst
 
 The fork includes whole batches whose publication transactions committed by that instant, including a batch committed at the exact cutoff. Producer-supplied event timestamps can be older or newer. When a catalog first enables commit-time history for an existing topic, coverage begins at its observed head.
 
-On the M2 Pro, two producers wrote to different partitions of the same topic while the branch was created. One cutoff gave `orders-a` ends of **12, 6, 0** and `orders-b` ends of **0, 1**. The branch wrote its first record at each of those offsets and copied **zero payload bytes** at fork time. [Measurements and reproduction](tests/interop/README.md#headless-m2-pro-multi-partition-result)
+Two producers wrote to different partitions of the same topic while the branch was created. One cutoff gave `orders-a` ends of **12, 6, 0** and `orders-b` ends of **0, 1**. The branch wrote its first record at each of those offsets and copied **zero payload bytes** at fork time. [Measurements and reproduction](tests/interop/README.md#multi-partition-point-in-time-forks)
 
 PostgreSQL locks the selected source partitions in a stable order, resolves their offsets and publishes the branch and all partition mappings in one transaction. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
 
@@ -41,7 +41,7 @@ Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hos
 
 Keep your application's `group.id` and point its `bootstrap.servers` at the branch. A current-head fork captures the parent's committed positions for the selected partitions, capped at each fork end. After creation, each listener tracks its own members, assignments and commits. Historical `--at` forks start with empty group offsets, so set `auto.offset.reset` for the desired first read.
 
-On the M2 Pro, the same group committed offsets **4 and 5** on the parent and **6 and 7** on the branch. After both brokers received SIGKILL, fresh Java consumers resumed at those exact offsets with both the classic and KIP-848 consumer protocols. [Restart evidence and reproduction](tests/interop/README.md#branch-isolated-consumer-groups)
+The same group committed offsets **4 and 5** on the parent and **6 and 7** on the branch. After both brokers received SIGKILL, fresh Java consumers resumed at those exact offsets with both the classic and KIP-848 consumer protocols. [Restart evidence and reproduction](tests/interop/README.md#branch-isolated-consumer-groups)
 
 ## Broker durability
 
@@ -52,7 +52,7 @@ The first diskless slice uploads each batch to Azure Blob storage and publishes 
 | After uploading the blob, before committing its offset | Only the seed record at offset 0 | Its retry committed at offset 1 |
 | After committing the offset, before acknowledging the producer | The seed at 0 and the new record at 1 | Its retry returned the existing offset 1 |
 
-In both runs the next write got offset 2. The final history contained three records and no duplicate. This was tested with PostgreSQL 17.12 and Azurite 3.35.0 on a headless M2 Pro. [Reproduce the crash tests](tests/interop/README.md#diskless-crash-recovery)
+In both runs the next write got offset 2. The final history contained three records and no duplicate. Both tests used PostgreSQL 17.12 and Azurite 3.35.0. [Reproduce the crash tests](tests/interop/README.md#diskless-crash-recovery)
 
 | Capability | Status |
 | --- | --- |
