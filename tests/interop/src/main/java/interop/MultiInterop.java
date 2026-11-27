@@ -4,10 +4,11 @@ import static interop.KafkaInterop.checkAcknowledgment;
 import static interop.KafkaInterop.checkOffsets;
 import static interop.KafkaInterop.consumeExpected;
 import static interop.KafkaInterop.require;
+import static interop.PitInterop.sibling;
+import static interop.PitInterop.signalReady;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.HashMap;
@@ -35,7 +36,8 @@ final class MultiInterop {
 
     static void run(String phase, String bootstrap, String prefix, Path checkpoint) throws Exception {
         String[] endpoints = bootstrap.split(",", -1);
-        String purpose = phase.equals("multi-write") ? "two separate root endpoints" : "separate root and child endpoints in that order";
+        String purpose = phase.equals("multi-write") ? "two separate root endpoints"
+                : "separate root and child endpoints in that order";
         require(endpoints.length == 2 && !endpoints[0].isBlank() && !endpoints[1].isBlank()
                         && !endpoints[0].equals(endpoints[1]), "Specify " + purpose);
         var a = new TopicPartition(prefix + "-a", 0);
@@ -222,19 +224,5 @@ final class MultiInterop {
 
     private static ProducerRecord<String, byte[]> record(TopicPartition partition, long offset, String branch) {
         return PitInterop.record(partition, offset, branch + "-" + partition.topic());
-    }
-
-    private static Path sibling(Path checkpoint, String suffix) {
-        return checkpoint.resolveSibling(checkpoint.getFileName() + suffix);
-    }
-
-    private static void signalReady(Path ready, String counts) throws Exception {
-        Path update = Files.createTempFile(ready.getParent(), "multi-ready-", ".tmp");
-        try {
-            Files.writeString(update, counts);
-            Files.move(update, ready, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(update);
-        }
     }
 }

@@ -135,7 +135,8 @@ def prove():
         FROM kafka_diskless.batches b JOIN kafka_diskless.topics t ON t.id=b.topic_id
         WHERE t.name IN ({TRAFFIC_TOPICS}) ORDER BY t.name,b.base_offset;
     """).splitlines()
-    expected = dict(line.split("\t") for line in args.state.joinpath("witness.tsv").read_text().splitlines())
+    expected = {name: int(end) for name, end in (line.split("\t") for line in
+                args.state.joinpath("witness.tsv").read_text().splitlines())}
     ends = dict.fromkeys(traffic_topics, 0)
     keys = []
     for row in rows:
@@ -143,9 +144,9 @@ def prove():
         assert int(base) == ends[name]
         ends[name] += int(count)
         if name in expected:
-            assert by_cut == ("t" if ends[name] <= int(expected[name]) else "f"), row
+            assert by_cut == ("t" if ends[name] <= expected[name] else "f"), row
         keys.append(key)
-    assert all(ends[name] > int(expected[name]) > 0 for name in active)
+    assert all(ends[name] > expected[name] > 0 for name in active)
     if args.multi:
         assert ends[args.topic + "-empty"] == 0 and ends[args.topic + "-control"] == 1
     child_rows = int(query("""

@@ -214,7 +214,7 @@ The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https
 
 ## Point-in-time forks
 
-Use `kbr branch create REPLAY --from prod --topic TOPIC --at TIMESTAMP` for one retained, one-partition root topic. Supply an RFC 3339 timestamp with a timezone. PostgreSQL commit times have microsecond precision. The fork includes complete batches committed at or before the cutoff and lets the child write independently at the resulting exclusive end. Omitting `--at` forks the current head.
+Use `kbr branch create REPLAY --from prod --topic TOPIC --at TIMESTAMP` for a retained root topic. Repeat `--topic` to select multiple topics. Each topic currently has one partition. Supply an RFC 3339 timestamp with a timezone. PostgreSQL commit times have microsecond precision. The fork includes complete batches committed at or before the cutoff and lets the child write independently at the resulting exclusive end. Omitting `--at` forks the current head.
 
 Start PostgreSQL with `track_commit_timestamp=on` for historical forks. The test Compose file sets it. Existing installations can check the setting with `SHOW track_commit_timestamp`. Changing this PostgreSQL setting requires a server restart. When upgrading an existing topic, the broker establishes a baseline at the current head. Earlier publications have no recorded time in the branch catalog. Future cutoffs and cutoffs before available history return an error. [PostgreSQL commit timestamp functions](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-COMMIT-TIMESTAMP)
 
@@ -244,3 +244,30 @@ The native arm64 broker and CLI were built from [3a39230](https://github.com/man
 | Fork and audit | The root reached end 11 before the CLI started and finished at 15. The child inherited exactly 0–7 and wrote its own value at 8. The root retained its original value at 8. |
 
 During ingestion and fork creation, the trace contained **15 root uploads, zero additional requests, and zero bytes copied by the fork**. The child held zero payload references of its own until its first write.
+
+## Multi-topic point-in-time forks
+
+Repeat `--topic` to put several one-partition topics behind one branch listener. The CLI reports the exclusive offset for each topic. The cutoff must fall within the recorded history of every selected topic. An empty partition that existed at the cutoff has end offset 0. A missing topic or an unavailable cutoff aborts the entire fork.
+
+```sh
+kbr branch create before-deploy --from prod \
+  --topic orders --topic payments --topic refunds --at "$DEPLOY_STARTED_AT"
+```
+
+With the PostgreSQL and Azurite test services configured as above, run `tests/interop/writable-branch.sh --multi`. Two stock Java producers write at different rates through separate root broker processes sharing the test catalog. A third topic stays empty. A fourth topic receives a control record and is omitted from the fork.
+
+The harness locks the selected root heads together, reads the database clock once, and records the three ends. After both producers advance, it queues both publishing sessions and the fork on those rows. It checks each inherited end independently against the original batch transaction's PostgreSQL commit time. Fresh Kafka clients verify the exact topic membership, records, offsets, keys, values, timestamps and headers, then write a distinct record at each branch end.
+
+### Headless M2 Pro multi-topic result
+
+On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 connected over Thunderbolt SSH forwards. The headless M2 Pro ran the native Rust binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and a dedicated Azurite 3.35.0 instance. The shared cutoff was **2026-11-27T17:53:35.416202Z**. [Native build](https://github.com/manojpardeshi/kafka-rust-core/commit/60b36904f17c178d6fd12ebec19f67b3577632a2)
+
+| Topic | Root end at cutoff | Inherited offsets | First child write | Final root end |
+| --- | ---: | --- | ---: | ---: |
+| `orders-a` | 10 | 0–9 | 10 | 21 |
+| `orders-b` | 5 | 0–4 | 5 | 11 |
+| `orders-empty` | 0 | Empty | 0 | 0 |
+
+The root heads had already reached 15, 8 and 0 when the CLI started. The child exposed exactly the three selected topics and left the root's keys, values and ends intact. The unselected control topic stayed on the root with one record.
+
+**Zero payload bytes copied.** The inherited batches totaled 2,145 bytes. From before ingestion until both producers stopped, the Blob access trace contained exactly 33 successful PUTs, one for each root object (21 + 11 + 1 control). There were zero other requests. The branch catalog contained three topic mappings and zero child batch rows before the audit wrote to it.

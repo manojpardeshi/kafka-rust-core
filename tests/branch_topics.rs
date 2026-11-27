@@ -56,13 +56,13 @@ fn migration_preserves_populated_legacy_branch() {
     let matches: i64 = tx
         .query_one(
             "SELECT count(*) FROM branches b JOIN branch_topics t USING (cluster_id)
-         JOIN branch_batches m USING (topic_id)
-         JOIN branch_producers p ON (p.id, p.cluster_id) = (m.producer_id, b.cluster_id)
-         WHERE b.name = 'preview' AND b.cluster_id = $1 AND t.parent_topic_id = $2
-           AND t.topic_id = $3 AND t.fork_offset = 3 AND t.next_offset = 5
-           AND m.base_offset = 3 AND m.record_count = 2 AND m.object_key = 'old-object'
-           AND m.digest = $4 AND m.size_bytes = 100 AND m.producer_id = $5
-           AND p.epoch = 2 AND m.producer_epoch = 2 AND m.base_sequence = 7",
+             JOIN branch_batches m USING (topic_id)
+             JOIN branch_producers p ON (p.id, p.cluster_id) = (m.producer_id, b.cluster_id)
+             WHERE b.name = 'preview' AND b.cluster_id = $1 AND t.parent_topic_id = $2
+               AND t.topic_id = $3 AND t.fork_offset = 3 AND t.next_offset = 5
+               AND m.base_offset = 3 AND m.record_count = 2 AND m.object_key = 'old-object'
+               AND m.digest = $4 AND m.size_bytes = 100 AND m.producer_id = $5
+               AND p.epoch = 2 AND m.producer_epoch = 2 AND m.base_sequence = 7",
             &[&cluster, &parent, &topic, &digest, &producer],
         )
         .unwrap()
@@ -71,7 +71,7 @@ fn migration_preserves_populated_legacy_branch() {
     let batch_topic_fk: bool = tx
         .query_one(
             "SELECT EXISTS (SELECT FROM pg_constraint WHERE conrelid = 'branch_batches'::regclass
-         AND confrelid = 'branch_topics'::regclass AND contype = 'f' AND convalidated)",
+                            AND confrelid = 'branch_topics'::regclass AND contype = 'f' AND convalidated)",
             &[],
         )
         .unwrap()
@@ -97,7 +97,7 @@ fn publish(client: &mut Client, id: Uuid, count: i32) -> SystemTime {
     let base: i64 = tx
         .query_one(
             "UPDATE kafka_diskless.topics SET next_offset = next_offset + $2::integer
-         WHERE id = $1 RETURNING next_offset - $2::integer",
+             WHERE id = $1 RETURNING next_offset - $2::integer",
             &[&id, &count],
         )
         .unwrap()
@@ -134,7 +134,7 @@ fn selected_topics_share_one_cutoff_and_failed_selections_leave_no_child() {
     let (payments, payments_id) = create_topic(&mut client);
     let cutoff = publish(&mut client, payments_id, 5);
     publish(&mut client, orders_id, 4);
-    publish(&mut client, payments_id, 2);
+    publish(&mut client, payments_id, 3);
 
     let fork = |topics: &[&str], at| create_branch_topics(&url, &name, ROOT, topics, at);
     assert_eq!(fork(&[], None).unwrap_err().kind(), ErrorKind::InvalidInput);
@@ -164,5 +164,5 @@ fn selected_topics_share_one_cutoff_and_failed_selections_leave_no_child() {
     );
     let current =
         create_branch_topics(&url, &Uuid::new_v4().to_string(), ROOT, &selected, None).unwrap();
-    assert_eq!(current, [(payments, 7), (orders, 7)]);
+    assert_eq!(current, [(payments, 8), (orders, 7)]);
 }

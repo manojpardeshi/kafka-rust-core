@@ -1,6 +1,6 @@
 # Git branches for Kafka
 
-**One topic, two different records at offset 42.** `kbr branch create` forks a one-partition topic at its current end or at a retained PostgreSQL commit time. Point a stock Kafka client at the branch's listener to read the shared history and append an independent suffix under the same topic name.
+**One topic, two different records at offset 42.** `kbr branch create` forks selected Kafka topics at their current ends or at one retained PostgreSQL commit time. Each topic currently has one partition. Point a stock Kafka client at the branch's listener to read the shared history and append an independent suffix under the same topic name.
 
 ![Design preview showing production and a replay sharing orders through offset 41, writing different records at 42, and a planned branch deletion.](docs/assets/branch-preview.gif)
 
@@ -21,18 +21,19 @@ cargo build --release --locked --bins
 
 Use `127.0.0.1:19092` as the replay application's `bootstrap.servers`. The original producer keeps writing to `127.0.0.1:9092`. Each listener advertises its own address. Consumers currently use explicit partition assignment.
 
-To replay an earlier state, supply an RFC 3339 instant with a timezone. Choose an instant within the source topic's recorded history and enable `track_commit_timestamp=on` on PostgreSQL. The included Compose setup enables it.
+To replay several topics together, repeat `--topic` and supply one RFC 3339 instant with a timezone. Choose an instant within every selected topic's recorded history and enable `track_commit_timestamp=on` on PostgreSQL. The included Compose setup enables it.
 
 ```sh
-./target/release/kbr branch create before-deploy --from prod --topic orders \
+./target/release/kbr branch create before-deploy --from prod \
+  --topic orders --topic payments --topic refunds \
   --at "$DEPLOY_STARTED_AT"
 ```
 
-The fork includes whole batches whose publication transactions committed by that instant, including a batch committed at the exact cutoff. Producer-supplied event timestamps can be older or newer. On catalog upgrade, historical coverage for an existing topic begins at its observed head.
+The fork includes whole batches whose publication transactions committed by that instant, including a batch committed at the exact cutoff. Producer-supplied event timestamps can be older or newer. When a catalog first enables commit-time history for an existing topic, coverage begins at its observed head.
 
-In the M2 Pro active-writer test, the root finished with 15 records. The replay inherited offsets 0–7 and wrote its own record at 8. All 15 Blob requests belonged to the root producer, so the historical fork copied zero payload bytes. [Commit times and reproduction](tests/interop/README.md#headless-m2-pro-point-in-time-result)
+On the M2 Pro, one cutoff produced exclusive ends of **10, 5 and 0** while two producers were writing. The branch appended at all three offsets, including the first record in its empty partition. Every Blob request during creation belonged to a root upload. [Measurements and reproduction](tests/interop/README.md#headless-m2-pro-multi-topic-result)
 
-PostgreSQL records the source topic ID and the exclusive fork offset in one transaction with the same partition lock used by writers. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
+PostgreSQL locks the selected source partitions in a stable order, resolves their offsets and publishes the branch and all topic mappings in one transaction. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
 
 Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hosted Kafka and fork selected topics from a retained mirror. Today the source is the Rust diskless broker. Consumer-group offsets are a later milestone. A replay that sends email or charges a card still needs sandbox credentials for those systems.
 
@@ -51,7 +52,7 @@ In both runs the next write got offset 2. The final history contained three reco
 | --- | --- |
 | One-partition diskless topics, produce, fetch, offset lookup and idempotent retries | Tested on `main` with PostgreSQL and Azurite |
 | Disk-backed three-broker replication and leader failover | Shipped in [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
-| Writable fork of one root topic at its current end or a retained commit time | Available on `main` with `kbr branch create [--at TIMESTAMP]` |
+| Writable fork of selected root topics at their current ends or one retained commit time | Available on `main` with `kbr branch create [--at TIMESTAMP]` |
 | Group-offset isolation, mirroring and the one-command demo | Planned for v0.3.0 |
 | Schema-aware masked branches | Planned for v0.4.0 |
 

@@ -16,6 +16,8 @@ cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
 
 Create topics with one partition and replication factor one. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
 
+When upgrading an existing diskless catalog to multi-topic branches, stop older broker and CLI versions that use that database before starting the new version. The first upgraded process migrates existing branch IDs, topic IDs and offsets into the per-topic mapping table. Old binaries query the previous table layout. Existing record batches stay in their original objects.
+
 The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Consumer groups, transactions and production Azure qualification are later release gates.
 
 ## Run the broker

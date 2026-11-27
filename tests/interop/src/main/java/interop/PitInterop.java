@@ -70,7 +70,7 @@ final class PitInterop {
                 end++;
                 System.out.printf("PIT_WRITE_ACKED offset=%d end=%d timestamp=%d%n", ack.offset(), end, next.timestamp());
                 if (end == READY_COUNT) {
-                    signalReady(ready, end);
+                    signalReady(ready, end + "\n");
                     System.out.printf("PIT_WRITER_READY end=%d%n", end);
                 }
                 Thread.sleep(40);
@@ -145,14 +145,14 @@ final class PitInterop {
         }
     }
 
-    private static Path sibling(Path checkpoint, String suffix) {
+    static Path sibling(Path checkpoint, String suffix) {
         return checkpoint.resolveSibling(checkpoint.getFileName() + suffix);
     }
 
-    private static void signalReady(Path ready, long count) throws IOException {
+    static void signalReady(Path ready, String contents) throws IOException {
         Path update = Files.createTempFile(ready.getParent(), "pit-ready-", ".tmp");
         try {
-            Files.writeString(update, count + "\n");
+            Files.writeString(update, contents);
             Files.move(update, ready, StandardCopyOption.ATOMIC_MOVE);
         } finally {
             Files.deleteIfExists(update);
