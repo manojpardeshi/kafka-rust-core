@@ -311,6 +311,13 @@ impl Broker {
         matches!(self.mode, Mode::Diskless(_))
     }
 
+    pub(crate) fn group_catalog(&self) -> Result<&crate::diskless::catalog::Catalog, i16> {
+        match &self.mode {
+            Mode::Diskless(d) => Ok(&d.db),
+            _ => Err(kafka_protocol::error::ResponseError::UnsupportedVersion.code()),
+        }
+    }
+
     pub fn init_producer(&self) -> Result<(i64, i16), i16> {
         match &self.mode {
             Mode::Diskless(s) => s.init_producer(),

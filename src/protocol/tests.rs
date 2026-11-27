@@ -2,6 +2,7 @@ use super::*;
 use bytes::BufMut;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+use kafka_protocol::messages::{FindCoordinatorRequest, OffsetCommitRequest, OffsetFetchRequest};
 use kafka_protocol::protocol::encode_request_header_into_buffer;
 
 fn request_frame(api: ApiKey, version: i16, request: &impl Encodable) -> Bytes {
@@ -62,6 +63,75 @@ fn negotiates_versions_and_falls_back_for_newer_clients() {
     assert_eq!(fallback.api_keys.len(), 1);
     assert_eq!(fallback.api_keys[0].api_key, ApiKey::ApiVersions as i16);
     assert_eq!(fallback.api_keys[0].max_version, 4);
+}
+
+#[test]
+fn consumer_group_api_versions_are_diskless_only() {
+    let local = api_versions(false, false);
+    let diskless = api_versions(false, true);
+    for (api, version) in [
+        (ApiKey::FindCoordinator, 4),
+        (ApiKey::JoinGroup, 9),
+        (ApiKey::SyncGroup, 5),
+        (ApiKey::Heartbeat, 4),
+        (ApiKey::LeaveGroup, 5),
+        (ApiKey::OffsetCommit, 9),
+        (ApiKey::OffsetFetch, 9),
+        (ApiKey::ConsumerGroupHeartbeat, 0),
+    ] {
+        assert!(!local.api_keys.iter().any(|key| key.api_key == api as i16));
+        let advertised = diskless
+            .api_keys
+            .iter()
+            .find(|key| key.api_key == api as i16)
+            .unwrap();
+        assert_eq!(
+            (advertised.min_version, advertised.max_version),
+            (version, version)
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let broker = open_broker(&dir);
+    for frame in [
+        request_frame(
+            ApiKey::FindCoordinator,
+            4,
+            &FindCoordinatorRequest::default(),
+        ),
+        request_frame(ApiKey::OffsetCommit, 9, &OffsetCommitRequest::default()),
+        request_frame(ApiKey::OffsetFetch, 9, &OffsetFetchRequest::default()),
+    ] {
+        assert_eq!(
+            handle_frame(frame, &broker).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+}
+
+#[test]
+fn find_coordinator_returns_the_listener_for_each_group_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::open(dir.path(), 1024, "broker.example".into(), 19_093).unwrap();
+    let request = FindCoordinatorRequest::default().with_coordinator_keys(vec![
+        StrBytes::from_static_str("first"),
+        StrBytes::from_static_str("second"),
+    ]);
+    let response = groups::find_coordinator(request.clone(), &broker);
+    assert_eq!(response.coordinators.len(), 2);
+    for (result, key) in response.coordinators.iter().zip(&request.coordinator_keys) {
+        assert_eq!(result.error_code, 0);
+        assert_eq!(&result.key, key);
+        assert_eq!(i32::from(result.node_id), 1);
+        assert_eq!(result.host.as_str(), "broker.example");
+        assert_eq!(result.port, 19_093);
+    }
+
+    let response = groups::find_coordinator(request.with_key_type(1), &broker);
+    assert!(response.coordinators.iter().all(|result| {
+        result.error_code == ResponseError::UnsupportedVersion.code()
+            && i32::from(result.node_id) == -1
+    }));
 }
 
 #[test]

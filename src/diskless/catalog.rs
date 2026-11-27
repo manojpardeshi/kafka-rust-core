@@ -196,7 +196,7 @@ impl Catalog {
         })
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Client>, i16> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Client>, i16> {
         let mut client = self.client.lock().map_err(|_| STORAGE_ERROR)?;
         if client.is_closed() {
             let mut fresh = connect(&self.config).map_err(|_| STORAGE_ERROR)?;

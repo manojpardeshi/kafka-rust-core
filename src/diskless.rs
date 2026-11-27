@@ -1,6 +1,6 @@
 //! Payloads become visible only through a committed PostgreSQL manifest entry.
 mod blob;
-mod catalog;
+pub(crate) mod catalog;
 
 use crate::broker::Topic;
 use crate::storage::batch;
@@ -15,7 +15,7 @@ const STORAGE_ERROR: i16 = 56;
 
 pub struct Diskless {
     blobs: Blob,
-    db: Catalog,
+    pub(crate) db: Catalog,
     #[cfg(feature = "diskless-crash-tests")]
     pause: Option<String>,
 }

@@ -157,7 +157,7 @@ fn fork(
     }
     let cluster = tx
         .query_opt(
-            "SELECT version, to_regclass('kafka_diskless.root_partitions') IS NOT NULL
+            "SELECT version, to_regclass('kafka_diskless.group_offsets') IS NOT NULL
          FROM kafka_diskless.cluster WHERE singleton",
             &[],
         )
@@ -225,6 +225,22 @@ fn fork(
             .map_err(database_error)?;
             offsets.push((name.to_owned(), partition.index, partition.end));
         }
+    }
+    // Current-head forks hold every selected parent partition lock. Offset
+    // commits take shared locks on those same rows before changing a position.
+    // A historical log cut has no historical consumer checkpoint to inherit.
+    if at.is_none() {
+        tx.execute(
+            "INSERT INTO kafka_diskless.group_offsets
+             (cluster_id, group_id, partition_id, committed_offset, leader_epoch, metadata)
+             SELECT bt.cluster_id, o.group_id, p.id, least(o.committed_offset, p.fork_offset),
+                    CASE WHEN o.committed_offset > p.fork_offset THEN -1 ELSE o.leader_epoch END, o.metadata
+             FROM kafka_diskless.branch_topics bt
+             JOIN kafka_diskless.branch_partitions p ON p.topic_id=bt.topic_id
+             JOIN kafka_diskless.group_offsets o ON o.partition_id=p.parent_partition_id
+             WHERE bt.cluster_id=$1 AND o.cluster_id=(SELECT cluster_id FROM kafka_diskless.cluster WHERE singleton)",
+            &[&cluster_id],
+        ).map_err(database_error)?;
     }
     tx.commit().map_err(database_error)?;
     Ok(offsets)

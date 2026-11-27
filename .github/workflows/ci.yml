@@ -78,3 +78,5 @@ jobs:
         run: tests/interop/writable-branch.sh --multi
       - name: Verify per-partition cuts under concurrent writes to the same topic
         run: tests/interop/writable-branch.sh --partitions
+      - name: Verify isolated consumer groups and offset recovery after SIGKILL
+        run: tests/interop/branch-groups.sh both

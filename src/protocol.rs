@@ -18,13 +18,17 @@ use kafka_protocol::messages::metadata_response::{
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::{
     ApiKey, ApiVersionsRequest, ApiVersionsResponse, CreateTopicsRequest, CreateTopicsResponse,
-    FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
-    MetadataResponse, ProduceRequest, ProduceResponse, RequestHeader, ResponseHeader, TopicName,
+    FetchRequest, FetchResponse, InitProducerIdRequest, InitProducerIdResponse, ListOffsetsRequest,
+    ListOffsetsResponse, MetadataRequest, MetadataResponse, ProduceRequest, ProduceResponse,
+    RequestHeader, ResponseHeader, TopicName,
 };
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
 use crate::{Broker, Topic};
-use kafka_protocol::messages::{InitProducerIdRequest, InitProducerIdResponse};
+
+mod classic;
+mod groups;
+mod modern;
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
@@ -39,6 +43,18 @@ const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::Metadata, 12, 12),
     (ApiKey::ApiVersions, 0, 4),
     (ApiKey::CreateTopics, 7, 7),
+];
+
+const DISKLESS_APIS: &[(ApiKey, i16, i16)] = &[
+    (ApiKey::FindCoordinator, 4, 4),
+    (ApiKey::JoinGroup, 9, 9),
+    (ApiKey::SyncGroup, 5, 5),
+    (ApiKey::Heartbeat, 4, 4),
+    (ApiKey::LeaveGroup, 5, 5),
+    (ApiKey::OffsetCommit, 9, 9),
+    (ApiKey::OffsetFetch, 9, 9),
+    (ApiKey::InitProducerId, 2, 2),
+    (ApiKey::ConsumerGroupHeartbeat, 0, 0),
 ];
 
 pub fn serve(mut stream: TcpStream, broker: &Broker) -> io::Result<()> {
@@ -76,12 +92,10 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
     Ok(Some(frame.into()))
 }
 
-const INIT_PRODUCER: (ApiKey, i16, i16) = (ApiKey::InitProducerId, 2, 2);
-
 fn apis(diskless: bool) -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
     SUPPORTED_APIS
         .iter()
-        .chain(diskless.then_some(&INIT_PRODUCER))
+        .chain(diskless.then_some(DISKLESS_APIS).into_iter().flatten())
 }
 
 fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut>> {
@@ -174,6 +188,33 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             version,
             correlation_id,
             &list_offsets(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::FindCoordinator => encode_response(
+            api,
+            version,
+            correlation_id,
+            &groups::find_coordinator(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::JoinGroup | ApiKey::SyncGroup | ApiKey::Heartbeat | ApiKey::LeaveGroup => {
+            return classic::handle(api, version, correlation_id, &mut frame, broker);
+        }
+        ApiKey::OffsetCommit => encode_response(
+            api,
+            version,
+            correlation_id,
+            &groups::offset_commit(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::OffsetFetch => encode_response(
+            api,
+            version,
+            correlation_id,
+            &groups::offset_fetch(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::ConsumerGroupHeartbeat => encode_response(
+            api,
+            version,
+            correlation_id,
+            &modern::heartbeat(decode_body(&mut frame, version)?, broker),
         ),
         _ => unreachable!("every advertised API has a handler"),
     }?;

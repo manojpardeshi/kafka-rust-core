@@ -1,6 +1,7 @@
 mod broker;
 mod cluster;
 mod diskless;
+mod groups;
 mod protocol;
 mod raft;
 mod replica;

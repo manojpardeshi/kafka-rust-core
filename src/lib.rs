@@ -41,7 +41,8 @@ pub mod catalog_db {
             .query_one(
                 "SELECT to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL,
                         to_regclass('kafka_diskless.branch_topics') IS NOT NULL,
-                        to_regclass('kafka_diskless.root_partitions') IS NOT NULL",
+                        to_regclass('kafka_diskless.root_partitions') IS NOT NULL,
+                        to_regclass('kafka_diskless.group_offsets') IS NOT NULL",
                 &[],
             )
             .map_err(database_error)?;
@@ -57,6 +58,10 @@ pub mod catalog_db {
         }
         if !installed.get::<_, bool>(2) {
             tx.batch_execute(include_str!("diskless/partitions.sql"))
+                .map_err(database_error)?;
+        }
+        if !installed.get::<_, bool>(3) {
+            tx.batch_execute(include_str!("diskless/groups.sql"))
                 .map_err(database_error)?;
         }
         Ok(())

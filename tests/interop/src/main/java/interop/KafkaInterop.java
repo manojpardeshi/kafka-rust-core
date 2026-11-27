@@ -57,6 +57,10 @@ public final class KafkaInterop {
             BranchInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
+        if (phase.startsWith("groups-")) {
+            BranchGroupInterop.run(phase, bootstrap, topic, checkpoint);
+            return;
+        }
         if (phase.startsWith("pit-")) {
             PitInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;

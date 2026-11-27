@@ -341,3 +341,42 @@ fn initialize(client: &mut Client) {
     .unwrap();
     tx.commit().unwrap();
 }
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database with track_commit_timestamp=on"]
+fn historical_fork_does_not_import_later_consumer_positions() {
+    let (url, mut client) = test_db();
+    initialize(&mut client);
+    let (topic, partitions) = create_topic(&mut client, 1);
+    let at = publish(&mut client, partitions[0], 3);
+    let group = Uuid::new_v4().to_string();
+    client
+        .execute(
+            "INSERT INTO kafka_diskless.group_offsets
+         SELECT cluster_id, $1, $2, 9, 2, 'later' FROM kafka_diskless.cluster WHERE singleton",
+            &[&group, &partitions[0]],
+        )
+        .unwrap();
+    let historical = Uuid::new_v4().to_string();
+    let current = Uuid::new_v4().to_string();
+    create_branch_partitions(&url, &historical, ROOT, &[&topic], Some(at)).unwrap();
+    create_branch_partitions(&url, &current, ROOT, &[&topic], None).unwrap();
+    let sql =
+        "SELECT o.committed_offset, o.leader_epoch, o.metadata FROM kafka_diskless.group_offsets o
+               JOIN kafka_diskless.branches b USING (cluster_id) WHERE b.name=$1 AND o.group_id=$2";
+    assert!(
+        client
+            .query_opt(sql, &[&historical, &group])
+            .unwrap()
+            .is_none()
+    );
+    let capped = client.query_one(sql, &[&current, &group]).unwrap();
+    assert_eq!(
+        (
+            capped.get::<_, i64>(0),
+            capped.get::<_, i32>(1),
+            capped.get::<_, &str>(2)
+        ),
+        (3, -1, "later")
+    );
+}
