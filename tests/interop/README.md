@@ -297,3 +297,28 @@ The headless mini ran native arm64 binaries, PostgreSQL 17.12 with commit timest
 By the time the CLI started, the two active root partitions had reached ends 18 and 9. Every inherited batch’s publication transaction committed at or before the cutoff. Every later batch was absent from the branch. The unselected control topic remained accessible only on the root.
 
 The inherited batches totaled **2,835 bytes**. During ingestion and fork creation, the Azurite trace contained exactly **38 PUTs** matching the 38 root objects, including the control record. There were **zero additional Blob requests**, **zero child batch rows** before the child’s first write, and **zero payload bytes copied by the fork**.
+
+## Branch-isolated consumer groups
+
+With the PostgreSQL and Azurite environment from the diskless setup, run the following on the host that will run both Kafka endpoints and the Java clients.
+
+```sh
+tests/interop/branch-groups.sh both
+```
+
+Use `classic` or `consumer` to run one protocol. Set `KAFKA_GROUP_BIN_DIR` to the absolute directory containing prebuilt `kafka-broker` and `kbr` binaries. Set `KAFKA_GROUP_KEEP_WORK=1` to keep the client checkpoints and broker logs.
+
+### Headless M2 Pro restart result
+
+On November 27, 2026, the headless Apple M2 Pro ran the native release build, both Kafka endpoints, PostgreSQL 17.12, Azurite 3.35.0 and the stock Java 4.4.0 clients on Temurin 21. Within each protocol run, root and child used an identical group ID and topic name. [Tested source](https://github.com/manojpardeshi/kafka-rust-core/commit/c909cdcf639b7101bebba0f7d2dceaa610cf495a)
+
+| Stock client protocol | Parent resumed on partitions 0, 1 | Branch resumed on partitions 0, 1 |
+| --- | --- | --- |
+| `group.protocol=classic` | 4, 5 | 6, 7 |
+| `group.protocol=consumer` (KIP-848) | 4, 5 | 6, 7 |
+
+Two parent consumers split the two partitions. When one left, the other took both back. During both rebalances the child kept both assignments. The active consumers then committed different positions and metadata, the client JVM exited without leaving the groups, and the harness sent SIGKILL to both brokers. All four broker exits across the two runs had status 137.
+
+On restart, fresh consumers used `subscribe()`, disabled auto-commit and set `auto.offset.reset=none`. Their first records on each partition matched the offsets above and the expected branch-specific keys and values. Fetching the committed offsets returned the original metadata, including `classic-root:p0` and `classic-child:p0` for the same partition and group ID. A query against PostgreSQL confirmed all eight live-group positions.
+
+A separate group had committed 1 and 8 before the fork, when both partition ends were 3. The branch inherited 1 and 3 with the original metadata. It kept those positions when the parent later committed 4 and 5. Historical `--at` forks start with empty consumer positions.

@@ -19,7 +19,7 @@ cargo build --release --locked --bins
   --listen 127.0.0.1:19092 --advertise 127.0.0.1:19092
 ```
 
-Use `127.0.0.1:19092` as the replay application's `bootstrap.servers`. The original producer keeps writing to `127.0.0.1:9092`. Each listener advertises its own address. Consumers currently use explicit partition assignment.
+Use `127.0.0.1:19092` as the replay application's `bootstrap.servers`. The original producer keeps writing to `127.0.0.1:9092`. Each listener advertises its own address. Consumers can use `subscribe()` with a branch-local group ID or assign partitions explicitly.
 
 To replay several topics together, repeat `--topic` and supply one RFC 3339 instant with a timezone. Choose an instant within every selected partition's recorded history and enable `track_commit_timestamp=on` on PostgreSQL. The included Compose setup enables it.
 
@@ -35,7 +35,13 @@ On the M2 Pro, two producers wrote to different partitions of the same topic whi
 
 PostgreSQL locks the selected source partitions in a stable order, resolves their offsets and publishes the branch and all partition mappings in one transaction. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
 
-Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hosted Kafka and fork selected topics from a retained mirror. Today the source is the Rust diskless broker. Consumer-group offsets are a later milestone. A replay that sends email or charges a card still needs sandbox credentials for those systems.
+Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hosted Kafka and fork selected topics from a retained mirror. Today the source is the Rust diskless broker. A replay that sends email or charges a card still needs sandbox credentials for those systems.
+
+## Resume the same consumer group on two branches
+
+Keep your application's `group.id` and point its `bootstrap.servers` at the branch. A current-head fork captures the parent's committed positions for the selected partitions, capped at each fork end. After creation, each listener tracks its own members, assignments and commits. Historical `--at` forks start with empty group offsets, so set `auto.offset.reset` for the desired first read.
+
+On the M2 Pro, the same group committed offsets **4 and 5** on the parent and **6 and 7** on the branch. After both brokers received SIGKILL, fresh Java consumers resumed at those exact offsets with both the classic and KIP-848 consumer protocols. [Restart evidence and reproduction](tests/interop/README.md#branch-isolated-consumer-groups)
 
 ## Broker durability
 
@@ -53,7 +59,8 @@ In both runs the next write got offset 2. The final history contained three reco
 | Multi-partition diskless topics, produce, fetch, offset lookup and idempotent retries | Tested on `main` with PostgreSQL and Azurite |
 | Disk-backed three-broker replication and leader failover | Shipped in [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
 | Writable fork of selected root topics at their current ends or one retained commit time | Available on `main` with `kbr branch create [--at TIMESTAMP]` |
-| Group-offset isolation, mirroring and the one-command demo | Planned for v0.3.0 |
+| Branch-isolated consumer groups and durable offset commits | Tested with stock Java classic and KIP-848 consumers |
+| Historical group checkpoints, mirroring and the one-command demo | Planned for v0.3.0 |
 | Schema-aware masked branches | Planned for v0.4.0 |
 
 [Run the broker](docs/run-broker.md) · [Branch design and release gates](ROADMAP.md) · [MIT license](LICENSE)

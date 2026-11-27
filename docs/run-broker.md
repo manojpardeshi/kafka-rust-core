@@ -14,11 +14,19 @@ export KAFKA_AZURE_CONTAINER=kafka-slice
 cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
 ```
 
-Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
+Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers can subscribe by topic or use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
 
 Before upgrading an existing diskless catalog, stop older brokers and CLI processes that use it. The first upgraded process migrates the catalog in a PostgreSQL transaction. Each existing root and branch log becomes partition 0, retaining its offsets, retry history and blob references. Branch and topic IDs survive the upgrade.
 
-The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Consumer groups, transactions and production Azure qualification are later release gates.
+The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Transactions and production Azure qualification are later release gates.
+
+### Consumer groups in diskless mode
+
+Set `bootstrap.servers` to the desired branch listener, keep the same `group.id`, and call `subscribe()`. The stock Java 4.4.0 acceptance test uses `enable.auto.commit=false` and `commitSync()`. The committed offset identifies the next record to read. Offset metadata and the optional leader epoch are persisted with it.
+
+The tested configurations are `group.protocol=classic` with the Java range assignor and `group.protocol=consumer` with `group.remote.assignor=range`. The latter supports dynamic members subscribing by topic name. It uses one-second heartbeats and an eight-second session lease. PostgreSQL serializes changes to membership and positions for each branch and group. Once a member expires, the coordinator can reassign its partitions.
+
+A current-head fork copies committed positions for its selected partitions, including commit metadata. It caps each position at the corresponding partition's fork end. Active members join the child separately. With a historical `--at` fork, each group starts with empty positions and the Kafka consumer's `auto.offset.reset` governs its first read. [Run the restart test](../tests/interop/README.md#branch-isolated-consumer-groups)
 
 ## Run the broker
 
