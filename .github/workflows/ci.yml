@@ -22,3 +22,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run tests
         run: cargo test --workspace --locked
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: tests/interop/pom.xml
+      - name: Verify stock Kafka client across a broker crash
+        run: tests/interop/local.sh
