@@ -1,4 +1,7 @@
+#[path = "diskless/blob.rs"]
+pub mod blob;
 pub mod branch;
+pub mod lifecycle;
 
 /// Included verbatim in the installed broker and management CLI.
 pub const LICENSE_TEXT: &str = include_str!("../LICENSE");
@@ -34,35 +37,80 @@ pub mod catalog_db {
         Ok(client)
     }
 
+    // Versions 1–5 predate the migration ledger. Adopt that layout once, then
+    // advance one immutable, ordered list in the same transaction as the DDL.
+    const MIGRATIONS: &[&str] = &[
+        include_str!("diskless/schema.sql"),
+        include_str!("diskless/history.sql"),
+        include_str!("diskless/branch_topics.sql"),
+        include_str!("diskless/partitions.sql"),
+        include_str!("diskless/groups.sql"),
+        include_str!("diskless/timestamps.sql"),
+        include_str!("diskless/objects.sql"),
+        include_str!("diskless/notifications.sql"),
+        include_str!("diskless/offset_metadata.sql"),
+    ];
+    fn recorded_version(tx: &mut Transaction<'_>) -> io::Result<Option<i32>> {
+        let present: bool = tx
+            .query_one(
+                "SELECT to_regclass('kafka_diskless.schema_version') IS NOT NULL",
+                &[],
+            )
+            .map_err(database_error)?
+            .get(0);
+        if !present {
+            return Ok(None);
+        }
+        let version: i32 = tx
+            .query_one(
+                "SELECT version FROM kafka_diskless.schema_version WHERE singleton",
+                &[],
+            )
+            .map_err(database_error)?
+            .get(0);
+        if !(0..=MIGRATIONS.len() as i32).contains(&version) {
+            return Err(io::Error::other("unsupported diskless schema version"));
+        }
+        Ok(Some(version))
+    }
+    pub fn schema_current(tx: &mut Transaction<'_>) -> io::Result<bool> {
+        Ok(recorded_version(tx)? == Some(MIGRATIONS.len() as i32))
+    }
     pub fn prepare_schema(tx: &mut Transaction<'_>) -> io::Result<()> {
         tx.batch_execute("SELECT pg_advisory_xact_lock(1801545313, 1)")
             .map_err(database_error)?;
-        let installed = tx
-            .query_one(
-                "SELECT to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL,
-                        to_regclass('kafka_diskless.branch_topics') IS NOT NULL,
-                        to_regclass('kafka_diskless.root_partitions') IS NOT NULL,
-                        to_regclass('kafka_diskless.group_offsets') IS NOT NULL",
-                &[],
+        let version = match recorded_version(tx)? {
+            Some(version) => version,
+            None => {
+                let version: i32 = tx
+                    .query_one(
+                        "SELECT CASE
+                    WHEN to_regclass('kafka_diskless.group_offsets') IS NOT NULL THEN 5
+                    WHEN to_regclass('kafka_diskless.root_partitions') IS NOT NULL THEN 4
+                    WHEN to_regclass('kafka_diskless.branch_topics') IS NOT NULL THEN 3
+                    WHEN to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL THEN 2
+                    ELSE 0 END",
+                        &[],
+                    )
+                    .map_err(database_error)?
+                    .get(0);
+                tx.batch_execute("CREATE SCHEMA IF NOT EXISTS kafka_diskless;
+                    CREATE TABLE kafka_diskless.schema_version (singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL)").map_err(database_error)?;
+                tx.execute(
+                    "INSERT INTO kafka_diskless.schema_version VALUES (true,$1)",
+                    &[&version],
+                )
+                .map_err(database_error)?;
+                version
+            }
+        };
+        for (index, ddl) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            tx.batch_execute(ddl).map_err(database_error)?;
+            tx.execute(
+                "UPDATE kafka_diskless.schema_version SET version=$1 WHERE singleton",
+                &[&(index as i32 + 1)],
             )
             .map_err(database_error)?;
-        if !installed.get::<_, bool>(0) {
-            tx.batch_execute(include_str!("diskless/schema.sql"))
-                .map_err(database_error)?;
-            tx.batch_execute(include_str!("diskless/history.sql"))
-                .map_err(database_error)?;
-        }
-        if !installed.get::<_, bool>(1) {
-            tx.batch_execute(include_str!("diskless/branch_topics.sql"))
-                .map_err(database_error)?;
-        }
-        if !installed.get::<_, bool>(2) {
-            tx.batch_execute(include_str!("diskless/partitions.sql"))
-                .map_err(database_error)?;
-        }
-        if !installed.get::<_, bool>(3) {
-            tx.batch_execute(include_str!("diskless/groups.sql"))
-                .map_err(database_error)?;
         }
         Ok(())
     }

@@ -1,3 +1,5 @@
+#[path = "../admin.rs"]
+mod admin;
 use std::{env, process::ExitCode, time::SystemTime};
 
 use chrono::DateTime;
@@ -5,12 +7,16 @@ use kafka_rust_core::{LICENSE_TEXT, branch::create_branch_partitions};
 
 const HELP: &str = "\
 Usage: kbr branch create NAME --from PARENT --topic TOPIC [--topic TOPIC ...] [--at RFC3339]
+       kbr branch delete NAME
+       kbr retention BRANCH --topic TOPIC --partition N --before OFFSET
+       kbr gc [--min-age-seconds N]
+       kbr admin serve 127.0.0.1:PORT
        kbr --license
 
 Fork every partition of the selected topics at its current end, or at one timestamp with --at.
 The timestamp requires a timezone, such as 2026-11-27T18:00:00Z.
 Fractional seconds are rounded down to microsecond precision.
-Set KAFKA_POSTGRES_URL to the broker's PostgreSQL connection URL.";
+Use KAFKA_POSTGRES_URL for direct access, or KBR_ADMIN_ADDR and KBR_ADMIN_TOKEN for remote administration.";
 
 struct CreateArgs<'a> {
     name: &'a str,
@@ -84,6 +90,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    if let Some(status) = admin::dispatch(&args) {
+        return status;
+    }
     if args == ["--license"] {
         print!("{LICENSE_TEXT}");
         return ExitCode::SUCCESS;
@@ -92,12 +101,19 @@ fn main() -> ExitCode {
         args.as_slice(),
         [] | ["-h" | "--help"]
             | ["branch", "-h" | "--help"]
-            | ["branch", "create", "-h" | "--help"]
+            | ["branch", "create" | "delete", "-h" | "--help"]
+            | ["gc" | "retention", "-h" | "--help"]
     ) {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
 
+    if matches!(
+        args.as_slice(),
+        ["branch", "delete", ..] | ["gc" | "retention", ..]
+    ) {
+        return maintenance(&args);
+    }
     let parsed = match args.as_slice() {
         ["branch", "create", rest @ ..] => parse_create_args(rest),
         _ => Err("expected the 'branch create' command".to_owned()),
@@ -144,6 +160,59 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("kbr: could not create branch '{}': {error}", args.name);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn maintenance(args: &[&str]) -> ExitCode {
+    use kafka_rust_core::lifecycle::{collect_objects, delete_branch, retain_partition};
+    let url = match env::var("KAFKA_POSTGRES_URL") {
+        Ok(url) if !url.trim().is_empty() => url,
+        _ => {
+            eprintln!("kbr: set KAFKA_POSTGRES_URL");
+            return ExitCode::FAILURE;
+        }
+    };
+    let usage = || {
+        eprintln!("{HELP}");
+        ExitCode::from(2)
+    };
+    let result = match args {
+        ["branch", "delete", name] => {
+            delete_branch(&url, name).map(|()| format!("Deleted branch '{name}'"))
+        }
+        ["gc"] => collect_objects(&url, 3600).map(|count| format!("Collected {count} objects")),
+        ["gc", "--min-age-seconds", age] => {
+            let Ok(age) = age.parse() else { return usage() };
+            collect_objects(&url, age).map(|count| format!("Collected {count} objects"))
+        }
+        [
+            "retention",
+            branch,
+            "--topic",
+            topic,
+            "--partition",
+            index,
+            "--before",
+            before,
+        ] => {
+            let (Ok(index), Ok(before)) = (index.parse(), before.parse()) else {
+                return usage();
+            };
+            retain_partition(&url, branch, topic, index, before).map(|start| {
+                format!("Retained '{topic}' partition {index} on '{branch}' from offset {start}")
+            })
+        }
+        _ => return usage(),
+    };
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("kbr: {error}");
             ExitCode::FAILURE
         }
     }

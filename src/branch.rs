@@ -104,6 +104,7 @@ struct RootTopic {
 struct RootPartition {
     id: Uuid,
     index: i32,
+    start: i64,
     end: i64,
 }
 
@@ -157,7 +158,7 @@ fn fork(
     }
     let cluster = tx
         .query_opt(
-            "SELECT version, to_regclass('kafka_diskless.group_offsets') IS NOT NULL
+            "SELECT version
          FROM kafka_diskless.cluster WHERE singleton",
             &[],
         )
@@ -167,7 +168,7 @@ fn fork(
         return Err(io::Error::other("unsupported diskless catalog version"));
     }
     // Upgrade a v1 catalog even when its broker is offline.
-    if !cluster.get::<_, bool>(1) {
+    if !crate::catalog_db::schema_current(&mut tx)? {
         // Release the catalog probe's relation locks before taking the DDL lock.
         tx.commit().map_err(database_error)?;
         tx = client.transaction().map_err(database_error)?;
@@ -182,6 +183,12 @@ fn fork(
         for root in roots.values_mut() {
             for partition in &mut root.partitions {
                 partition.end = historical_offset(&mut tx, partition.id, partition.end, instant)?;
+                if partition.end < partition.start {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "fork predates retained root history",
+                    ));
+                }
             }
         }
     }
@@ -212,14 +219,15 @@ fn fork(
         for partition in &root.partitions {
             tx.execute(
                 "INSERT INTO kafka_diskless.branch_partitions
-                 (id, topic_id, parent_partition_id, partition_index, fork_offset, next_offset)
-                 VALUES ($1, $2, $3, $4, $5, $5)",
+                 (id, topic_id, parent_partition_id, partition_index, fork_offset, next_offset, start_offset)
+                 VALUES ($1, $2, $3, $4, $5, $5, $6)",
                 &[
                     &Uuid::new_v4(),
                     &child_topic,
                     &partition.id,
                     &partition.index,
                     &partition.end,
+                    &partition.start,
                 ],
             )
             .map_err(database_error)?;
@@ -255,7 +263,7 @@ fn lock_partitions(
     // immutable and give overlapping forks a consistent lock order.
     let rows = tx
         .query(
-            "SELECT t.name, t.id, p.id, p.partition_index, p.next_offset
+            "SELECT t.name, t.id, p.id, p.partition_index, p.next_offset,p.start_offset
              FROM kafka_diskless.topics t JOIN kafka_diskless.root_partitions p ON p.topic_id = t.id
              WHERE t.name = ANY($1) ORDER BY p.id FOR UPDATE OF p",
             &[&topics],
@@ -271,6 +279,7 @@ fn lock_partitions(
             id: row.get(2),
             index: row.get(3),
             end: row.get(4),
+            start: row.get(5),
         });
     }
     if roots.len() != topics.len() {

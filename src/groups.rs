@@ -47,6 +47,18 @@ pub(crate) fn with_state<T>(
     let id = cluster(broker)?;
     let mut client = broker.group_catalog()?.connection()?;
     let mut tx = client.transaction().map_err(db_error)?;
+    // Deletion takes FOR UPDATE on this immutable branch generation.
+    if broker.group_catalog()?.is_child()
+        && tx
+            .query_opt(
+                "SELECT 1 FROM kafka_diskless.branches WHERE cluster_id=$1 FOR SHARE",
+                &[&id],
+            )
+            .map_err(db_error)?
+            .is_none()
+    {
+        return Err(E::CoordinatorNotAvailable.code());
+    }
     // Also serialize first joins when no membership row exists. A hash
     // collision only serializes unrelated groups; every data key uses the UUID.
     let lock_key = format!("{id}/{group}");
@@ -169,7 +181,7 @@ pub(crate) fn commit(
                 errors.push(E::UnknownTopicOrPartition.code());
                 continue;
             };
-            if offset.offset < 0 || offset.metadata.as_deref().is_some_and(|m| m.contains('\0')) {
+            if offset.offset < 0 {
                 errors.push(E::InvalidRequest.code());
                 continue;
             }
@@ -177,11 +189,12 @@ pub(crate) fn commit(
                 errors.push(E::OffsetMetadataTooLarge.code());
                 continue;
             }
+            let metadata = offset.metadata.as_ref().map(String::as_bytes);
             tx.execute("INSERT INTO kafka_diskless.group_offsets
                 (cluster_id,group_id,partition_id,committed_offset,leader_epoch,metadata) VALUES ($1,$2,$3,$4,$5,$6)
                 ON CONFLICT (cluster_id,group_id,partition_id) DO UPDATE
                 SET committed_offset=excluded.committed_offset, leader_epoch=excluded.leader_epoch, metadata=excluded.metadata",
-                &[&id,&group,part,&offset.offset,&offset.epoch,&offset.metadata]).map_err(db_error)?;
+                &[&id,&group,part,&offset.offset,&offset.epoch,&metadata]).map_err(db_error)?;
             errors.push(0);
         }
         Ok(errors)
@@ -207,16 +220,21 @@ pub(crate) fn fetch(
         let offsets: BTreeMap<Uuid, _> = rows
             .iter()
             .map(|r| {
-                (
+                let metadata = r
+                    .get::<_, Option<Vec<u8>>>(3)
+                    .map(String::from_utf8)
+                    .transpose()
+                    .map_err(|_| E::KafkaStorageError.code())?;
+                Ok((
                     r.get(0),
                     Offset {
                         offset: r.get(1),
                         epoch: r.get(2),
-                        metadata: r.get(3),
+                        metadata,
                     },
-                )
+                ))
             })
-            .collect();
+            .collect::<Result<_, i16>>()?;
         let resolve = |key: &Key| {
             let part = parts.get(key);
             let value = part.and_then(|p| offsets.get(p)).cloned();

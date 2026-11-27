@@ -101,7 +101,7 @@ fn invalid_record_sets_leave_partition_unchanged() {
         let mut bad = valid.clone();
         bad[position] = byte;
         if position == 21 {
-            bad[22] = 1; // Unsupported codec.
+            bad[22] = 7; // Unknown codec.
         }
         checksum(&mut bad);
         failures.push(bad);
@@ -206,4 +206,72 @@ fn serialized_concurrent_producers_get_distinct_durable_ranges() {
     drop(log);
     let log = Log::open(dir.path(), 300).unwrap();
     assert_eq!(log.end_offset(), 48);
+}
+
+#[test]
+fn compressed_records_keep_wire_bytes_and_are_validated_on_recovery() {
+    use flate2::{Compression, write::GzEncoder};
+    use lz4_flex::frame::FrameEncoder;
+    use std::io::Write;
+
+    let mut original = batch(&[100, 10, 120, 30]);
+    // The searchable maximum must come from the actual records.
+    original[35..43].copy_from_slice(&999_i64.to_be_bytes());
+    let records = &original[61..];
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(records).unwrap();
+    let mut lz4 = FrameEncoder::new(Vec::new());
+    lz4.write_all(records).unwrap();
+    let mut xerial = b"\x82SNAPPY\0\0\0\0\x01\0\0\0\x01".to_vec();
+    for chunk in records.chunks(9) {
+        let compressed = snap::raw::Encoder::new().compress_vec(chunk).unwrap();
+        xerial.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        xerial.extend(compressed);
+    }
+    let codecs = [
+        (1_u16, gzip.finish().unwrap()),
+        (2, xerial),
+        (2, snap::raw::Encoder::new().compress_vec(records).unwrap()),
+        (3, lz4.finish().unwrap()),
+        (4, zstd::stream::encode_all(records, 3).unwrap()),
+    ];
+    for (codec, encoded) in codecs {
+        let encode_batch = |compressed: &[u8]| {
+            let mut batch = original[..61].to_vec();
+            batch.extend(compressed);
+            let length = (batch.len() - 12) as i32;
+            batch[8..12].copy_from_slice(&length.to_be_bytes());
+            batch[21..23].copy_from_slice(&codec.to_be_bytes());
+            checksum(&mut batch);
+            batch
+        };
+        let compressed = encode_batch(&encoded);
+        let dir = tempdir().unwrap();
+        let mut log = Log::open(dir.path(), 1024).unwrap();
+        assert_eq!(log.append(&compressed).unwrap(), 0);
+        assert!(
+            log.append(&encode_batch(&encoded[..encoded.len() - 1]))
+                .is_err()
+        );
+        if codec == 3 {
+            assert!(
+                log.append(&encode_batch(&encoded[..encoded.len() - 4]))
+                    .is_err()
+            );
+        }
+        let mut short_count = compressed.clone();
+        short_count[23..27].copy_from_slice(&2_i32.to_be_bytes());
+        short_count[57..61].copy_from_slice(&3_i32.to_be_bytes());
+        checksum(&mut short_count);
+        assert!(log.append(&short_count).is_err());
+        let mut corrupt_crc = compressed.clone();
+        corrupt_crc[17] ^= 1;
+        assert!(log.append(&corrupt_crc).is_err());
+        drop(log);
+        let log = Log::open(dir.path(), 1024).unwrap();
+        assert_eq!(log.end_offset(), 4);
+        assert_eq!(log.fetch(0, 1024).unwrap(), compressed);
+        assert_eq!(log.offset_at(110).unwrap(), (120, 2));
+        assert_eq!(log.offset_at(121).unwrap(), (-1, -1));
+    }
 }

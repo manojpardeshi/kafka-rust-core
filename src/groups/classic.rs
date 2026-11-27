@@ -165,7 +165,12 @@ impl ClassicState {
             .clone()
     }
 
-    pub(crate) fn join(&mut self, request: &JoinGroupRequest, now: i64) -> Result<JoinStart, i16> {
+    pub(crate) fn join(
+        &mut self,
+        request: &JoinGroupRequest,
+        require_known_member_id: bool,
+        now: i64,
+    ) -> Result<JoinStart, i16> {
         self.advance(now);
         if !(1..=MAX_TIMEOUT_MS).contains(&request.session_timeout_ms)
             || !(1..=MAX_TIMEOUT_MS).contains(&request.rebalance_timeout_ms)
@@ -214,7 +219,7 @@ impl ClassicState {
         } else {
             requested_id.to_owned()
         };
-        if requested_id.is_empty() && instance.is_none() {
+        if require_known_member_id && requested_id.is_empty() && instance.is_none() {
             self.pending
                 .insert(id.clone(), now + i64::from(request.session_timeout_ms));
             return Ok(JoinStart::Identify(id));
@@ -359,6 +364,7 @@ impl ClassicState {
     pub(crate) fn sync(
         &mut self,
         request: &SyncGroupRequest,
+        require_protocol: bool,
         now: i64,
     ) -> Result<Option<SyncGroupResponse>, i16> {
         self.advance(now);
@@ -368,8 +374,11 @@ impl ClassicState {
         if matches!(self.phase, Phase::Preparing { .. }) {
             return Err(ResponseError::RebalanceInProgress.code());
         }
-        if request.protocol_type.as_ref().map(StrBytes::as_str) != Some(self.protocol_type.as_str())
-            || request.protocol_name.as_ref().map(StrBytes::as_str) != Some(self.protocol.as_str())
+        if require_protocol
+            && (request.protocol_type.as_ref().map(StrBytes::as_str)
+                != Some(self.protocol_type.as_str())
+                || request.protocol_name.as_ref().map(StrBytes::as_str)
+                    != Some(self.protocol.as_str()))
         {
             return Err(ResponseError::InconsistentGroupProtocol.code());
         }
@@ -499,14 +508,14 @@ mod tests {
 
     fn register(state: &mut ClassicState, metadata: &'static [u8], now: i64) -> JoinGroupRequest {
         let req = request(metadata);
-        let JoinStart::Identify(id) = state.join(&req, now).unwrap() else {
+        let JoinStart::Identify(id) = state.join(&req, true, now).unwrap() else {
             panic!()
         };
         req.with_member_id(string(&id))
     }
 
     fn join_generation(state: &mut ClassicState, req: &JoinGroupRequest, now: i64) -> i32 {
-        let JoinStart::Await { member, generation } = state.join(req, now).unwrap() else {
+        let JoinStart::Await { member, generation } = state.join(req, true, now).unwrap() else {
             panic!()
         };
         assert_eq!(member, req.member_id.as_str());
@@ -545,6 +554,7 @@ mod tests {
         state
             .sync(
                 &sync(aid, gen1).with_assignments(vec![assignment(aid, b"both")]),
+                true,
                 2,
             )
             .unwrap();
@@ -582,11 +592,12 @@ mod tests {
             state.heartbeat(&hb, 7),
             Err(ResponseError::IllegalGeneration.code())
         );
-        assert_eq!(state.sync(&sync(bid, gen2), 7).unwrap(), None);
+        assert_eq!(state.sync(&sync(bid, gen2), true, 7).unwrap(), None);
         let result = state
             .sync(
                 &sync(aid, gen2)
                     .with_assignments(vec![assignment(aid, b"even"), assignment(bid, b"odd")]),
+                true,
                 8,
             )
             .unwrap()
@@ -594,7 +605,7 @@ mod tests {
         assert_eq!(result.assignment.as_ref(), b"even");
         assert_eq!(
             state
-                .sync(&sync(bid, gen2), 9)
+                .sync(&sync(bid, gen2), true, 9)
                 .unwrap()
                 .unwrap()
                 .assignment
@@ -622,7 +633,9 @@ mod tests {
         let mut state = ClassicState::default();
         let a = register(&mut state, b"a", 0);
         let gen1 = join_generation(&mut state, &a, 1);
-        state.sync(&sync(a.member_id.as_str(), gen1), 2).unwrap();
+        state
+            .sync(&sync(a.member_id.as_str(), gen1), true, 2)
+            .unwrap();
         let b = register(&mut state, b"b", 800);
         let gen2 = join_generation(&mut state, &b, 801);
         assert!(
@@ -655,17 +668,18 @@ mod tests {
         let JoinStart::Await {
             member: old,
             generation,
-        } = state.join(&req, 1).unwrap()
+        } = state.join(&req, true, 1).unwrap()
         else {
             panic!()
         };
         state
             .sync(
                 &sync(&old, generation).with_group_instance_id(req.group_instance_id.clone()),
+                true,
                 2,
             )
             .unwrap();
-        let JoinStart::Await { member: new, .. } = state.join(&req, 3).unwrap() else {
+        let JoinStart::Await { member: new, .. } = state.join(&req, true, 3).unwrap() else {
             panic!()
         };
         assert_ne!(old, new);
@@ -685,13 +699,13 @@ mod tests {
         let a = register(&mut state, b"a", 0);
         let generation = join_generation(&mut state, &a, 1);
         state
-            .sync(&sync(a.member_id.as_str(), generation), 2)
+            .sync(&sync(a.member_id.as_str(), generation), true, 2)
             .unwrap();
         let other = request(b"").with_protocols(vec![
             JoinGroupRequestProtocol::default().with_name(string("other")),
         ]);
         assert_eq!(
-            state.join(&other, 3).err(),
+            state.join(&other, true, 3).err(),
             Some(ResponseError::InconsistentGroupProtocol.code())
         );
         assert_eq!(

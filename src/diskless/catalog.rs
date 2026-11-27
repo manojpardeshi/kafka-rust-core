@@ -1,6 +1,6 @@
+use r2d2::{ManageConnection, Pool, PooledConnection};
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Mutex, MutexGuard};
 
 use kafka_protocol::error::ResponseError;
 use kafka_rust_core::branch::ROOT;
@@ -20,9 +20,11 @@ const CLUSTER_ROW: &str =
 
 pub struct BatchRef {
     pub key: String,
+    pub object_offset: i64,
     pub digest: [u8; 32],
     pub size: i32,
     pub count: i32,
+    pub max_timestamp: i64,
     pub producer_id: i64,
     pub epoch: i16,
     pub sequence: i32,
@@ -31,8 +33,17 @@ pub struct BatchRef {
 pub struct Stored {
     pub base: i64,
     pub key: String,
+    pub object_offset: i64,
     pub digest: [u8; 32],
     pub size: i32,
+}
+
+pub(super) struct TimestampCandidate {
+    pub stored: Stored,
+    pub count: i32,
+    pub max_timestamp: Option<i64>,
+    table: &'static str,
+    partition: Uuid,
 }
 
 const ROOT_BATCHES: &str = "kafka_diskless.batches";
@@ -104,6 +115,7 @@ impl Child {
 
 struct Head<'a> {
     id: Uuid,
+    start: i64,
     end: i64,
     child_partition: Option<&'a ChildPartition>,
 }
@@ -121,11 +133,34 @@ impl Head<'_> {
 
 pub struct Catalog {
     pub cluster_id: String,
-    root_id: String,
     child: Option<Child>,
-    store_identity: String,
+    pub(crate) config: Config,
+    pool: Pool<Manager>,
+}
+pub(crate) struct Manager {
     config: Config,
-    client: Mutex<Client>,
+    root_id: String,
+    store_identity: String,
+}
+impl ManageConnection for Manager {
+    type Connection = Client;
+    type Error = io::Error;
+    fn connect(&self) -> io::Result<Client> {
+        let mut c = connect(&self.config)?;
+        let row = c.query_one(CLUSTER_ROW, &[]).map_err(database_error)?;
+        if cluster_id(row, &self.store_identity)? != self.root_id {
+            return Err(io::Error::other("catalog identity changed"));
+        }
+        Ok(c)
+    }
+    fn is_valid(&self, c: &mut Client) -> io::Result<()> {
+        c.simple_query("SELECT 1")
+            .map_err(database_error)
+            .map(|_| ())
+    }
+    fn has_broken(&self, c: &mut Client) -> bool {
+        c.is_closed()
+    }
 }
 
 fn storage_error(err: postgres::Error) -> i16 {
@@ -157,6 +192,10 @@ fn cluster_id(row: postgres::Row, store_identity: &str) -> io::Result<String> {
 }
 
 impl Catalog {
+    pub(crate) fn is_child(&self) -> bool {
+        self.child.is_some()
+    }
+
     #[cfg(test)]
     pub fn open(url: &str, store_identity: &str) -> io::Result<Self> {
         Self::open_branch(url, store_identity, ROOT)
@@ -188,35 +227,48 @@ impl Catalog {
             cluster_id: child
                 .as_ref()
                 .map_or_else(|| root_id.clone(), |b| b.cluster_id.to_string()),
-            root_id,
             child,
-            store_identity: store_identity.to_owned(),
+            pool: Pool::builder()
+                .max_size(6)
+                .min_idle(Some(0))
+                .test_on_check_out(false)
+                .connection_timeout(std::time::Duration::from_secs(5))
+                .build_unchecked(Manager {
+                    config: config.clone(),
+                    root_id,
+                    store_identity: store_identity.to_owned(),
+                }),
             config,
-            client: Mutex::new(client),
         })
     }
 
-    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Client>, i16> {
-        let mut client = self.client.lock().map_err(|_| STORAGE_ERROR)?;
-        if client.is_closed() {
-            let mut fresh = connect(&self.config).map_err(|_| STORAGE_ERROR)?;
-            let row = fresh.query_one(CLUSTER_ROW, &[]).map_err(storage_error)?;
-            if cluster_id(row, &self.store_identity).map_err(|_| STORAGE_ERROR)? != self.root_id {
-                return Err(STORAGE_ERROR);
+    pub(crate) fn connection(&self) -> Result<PooledConnection<Manager>, i16> {
+        // The server can close an idle pooled connection after it was returned.
+        // Retry only this read-only generation check, before giving out the lease.
+        for _ in 0..2 {
+            let mut c = self.pool.get().map_err(|_| STORAGE_ERROR)?;
+            if c.is_closed() {
+                continue;
             }
             if let Some(child) = &self.child {
-                let current = Child::load(&mut fresh, &child.name).map_err(|_| STORAGE_ERROR)?;
-                if &current != child {
-                    return Err(STORAGE_ERROR);
+                match c.query_opt(
+                    "SELECT 1 FROM kafka_diskless.branches WHERE name=$1 AND cluster_id=$2",
+                    &[&child.name, &child.cluster_id],
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err(UNKNOWN_PARTITION),
+                    Err(_) if c.is_closed() => continue,
+                    Err(e) => return Err(storage_error(e)),
                 }
             }
-            *client = fresh;
+            return Ok(c);
         }
-        Ok(client)
+        Err(STORAGE_ERROR)
     }
 
     pub fn topics(&self) -> Result<Vec<Topic>, i16> {
         if let Some(child) = &self.child {
+            drop(self.connection()?);
             return Ok(child
                 .topics
                 .iter()
@@ -254,6 +306,7 @@ impl Catalog {
             return Err(ResponseError::InvalidPartitions.code());
         }
         if let Some(child) = &self.child {
+            drop(self.connection()?);
             return Err(if child.topics.contains_key(name) {
                 ResponseError::TopicAlreadyExists.code()
             } else {
@@ -337,7 +390,7 @@ impl Catalog {
                 .ok_or(UNKNOWN_PARTITION)?;
             let row = client.query_opt(
                 &format!(
-                    "SELECT p.id, p.next_offset FROM kafka_diskless.branch_partitions p
+                    "SELECT p.id, p.next_offset,p.start_offset FROM kafka_diskless.branch_partitions p
                      WHERE p.id = $1{suffix}"
                 ),
                 &[&p.id],
@@ -346,7 +399,7 @@ impl Catalog {
         } else {
             let row = client.query_opt(
                 &format!(
-                    "SELECT p.id, p.next_offset FROM kafka_diskless.root_partitions p
+                    "SELECT p.id, p.next_offset,p.start_offset FROM kafka_diskless.root_partitions p
                      JOIN kafka_diskless.topics t ON t.id = p.topic_id
                      WHERE t.name = $1 AND p.partition_index = $2{suffix}"
                 ),
@@ -358,6 +411,7 @@ impl Catalog {
         Ok(Head {
             id: row.get(0),
             end: row.get(1),
+            start: row.get(2),
             child_partition,
         })
     }
@@ -398,8 +452,8 @@ impl Catalog {
             &format!(
                 "INSERT INTO {}
                 (partition_id, base_offset, record_count, object_key, digest, size_bytes,
-                 producer_id, producer_epoch, base_sequence)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 producer_id, producer_epoch, base_sequence,object_offset,max_timestamp)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,$10,$11)",
                 self.batch_table()
             ),
             &[
@@ -412,6 +466,8 @@ impl Catalog {
                 &producer,
                 &producer.map(|_| batch.epoch),
                 &producer.map(|_| batch.sequence),
+                &batch.object_offset,
+                &batch.max_timestamp,
             ],
         )
         .map_err(storage_error)?;
@@ -437,6 +493,89 @@ impl Catalog {
             .end)
     }
 
+    pub(super) fn timestamp_candidate(
+        &self,
+        name: &str,
+        partition: i32,
+        from: i64,
+        end: i64,
+        timestamp: i64,
+    ) -> Result<Option<TimestampCandidate>, i16> {
+        let mut client = self.connection()?;
+        let head = self.head(&mut *client, name, partition, false)?;
+        let mut lower = from.max(head.start);
+        let end = end.min(head.end);
+        while lower < end {
+            let (table, source, upper) = head.source_at(lower);
+            let upper = upper.min(end);
+            // Offset order matters even when the producer's clock moves backwards.
+            // An unknown legacy maximum is a candidate until the verified payload
+            // supplies it. Never skip such a batch in favor of a later known hit.
+            let row = client
+                .query_opt(
+                    &format!(
+                        "SELECT base_offset, record_count, object_key, digest, size_bytes,
+                                 object_offset, max_timestamp FROM {table}
+                          WHERE partition_id = $1 AND base_offset >= $2 AND base_offset < $3
+                          AND (max_timestamp >= $4 OR max_timestamp IS NULL)
+                          ORDER BY base_offset LIMIT 1"
+                    ),
+                    &[&source, &lower, &upper, &timestamp],
+                )
+                .map_err(storage_error)?;
+            if let Some(row) = row {
+                return Ok(Some(TimestampCandidate {
+                    stored: Stored {
+                        base: row.get(0),
+                        key: row.get(2),
+                        digest: row
+                            .get::<_, &[u8]>(3)
+                            .try_into()
+                            .map_err(|_| STORAGE_ERROR)?,
+                        size: row.get(4),
+                        object_offset: row.get(5),
+                    },
+                    count: row.get(1),
+                    max_timestamp: row.get(6),
+                    table,
+                    partition: source,
+                }));
+            }
+            lower = upper;
+        }
+        Ok(None)
+    }
+
+    pub(super) fn backfill_timestamp(
+        &self,
+        candidate: &TimestampCandidate,
+        max_timestamp: i64,
+    ) -> Result<(), i16> {
+        self.connection()?
+            .execute(
+                &format!(
+                    "UPDATE {} SET max_timestamp = $3 WHERE partition_id = $1
+                      AND base_offset = $2 AND digest = $4 AND max_timestamp IS NULL",
+                    candidate.table
+                ),
+                &[
+                    &candidate.partition,
+                    &candidate.stored.base,
+                    &max_timestamp,
+                    &&candidate.stored.digest[..],
+                ],
+            )
+            .map_err(storage_error)?;
+        Ok(())
+    }
+
+    pub fn start_offset(&self, name: &str, partition: i32) -> Result<i64, i16> {
+        Ok(self
+            .head(&mut *self.connection()?, name, partition, false)?
+            .start)
+    }
+
+    #[cfg(test)]
     pub fn refs(
         &self,
         name: &str,
@@ -444,15 +583,26 @@ impl Catalog {
         from: i64,
         max_bytes: usize,
     ) -> Result<(i64, Vec<Stored>), i16> {
+        self.visible_refs(name, partition, from, max_bytes)
+            .map(|(_, end, refs)| (end, refs))
+    }
+
+    pub fn visible_refs(
+        &self,
+        name: &str,
+        partition: i32,
+        from: i64,
+        max_bytes: usize,
+    ) -> Result<(i64, i64, Vec<Stored>), i16> {
         let mut client = self.connection()?;
         let head = self.head(&mut *client, name, partition, false)?;
         let end = head.end;
-        if !(0..=end).contains(&from) {
+        if !(head.start..=end).contains(&from) {
             return Err(ResponseError::OffsetOutOfRange.code());
         }
         let mut result = Vec::new();
         if from == end || max_bytes == 0 {
-            return Ok((end, result));
+            return Ok((head.start, end, result));
         }
         // References never change. Pin the visible end before paging to exclude later commits.
         let (table, source, _) = head.source_at(from);
@@ -473,7 +623,7 @@ impl Catalog {
             let rows = client
                 .query(
                     &format!(
-                        "SELECT base_offset, record_count, object_key, digest, size_bytes
+                        "SELECT base_offset, record_count, object_key, digest, size_bytes, object_offset
                          FROM {table} WHERE partition_id = $1 AND base_offset >= $2
                          AND base_offset < $3 ORDER BY base_offset LIMIT 64"
                     ),
@@ -489,11 +639,12 @@ impl Catalog {
                     return Err(STORAGE_ERROR);
                 }
                 if !result.is_empty() && size as usize > remaining {
-                    return Ok((end, result));
+                    return Ok((head.start, end, result));
                 }
                 result.push(Stored {
                     base,
                     key: row.get(2),
+                    object_offset: row.get(5),
                     digest: row
                         .get::<_, &[u8]>(3)
                         .try_into()
@@ -507,7 +658,7 @@ impl Catalog {
                     .ok_or(STORAGE_ERROR)?;
             }
         }
-        Ok((end, result))
+        Ok((head.start, end, result))
     }
 
     // Called with the partition locked. The committed references double as the producer
@@ -598,6 +749,8 @@ mod tests {
     fn batch(producer_id: i64, sequence: i32, count: i32, digest: u8) -> BatchRef {
         BatchRef {
             key: Uuid::new_v4().to_string(),
+            object_offset: 0,
+            max_timestamp: i64::from(digest),
             digest: [digest; 32],
             size: 100,
             count,
@@ -605,6 +758,54 @@ mod tests {
             epoch: 0,
             sequence,
         }
+    }
+
+    #[test]
+    #[ignore = "requires disposable PostgreSQL"]
+    fn timestamp_candidates_respect_offset_order_branch_cuts_and_legacy_rows() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let root = Catalog::open(&url, "catalog-integration-test").unwrap();
+        let name = Uuid::new_v4().to_string();
+        let topic = root.create(&name, 1, false).unwrap();
+        let id = partition_id(&root, topic.id, 0);
+        let append = |catalog: &Catalog, max_timestamp| {
+            let mut item = batch(-1, -1, 3, 9);
+            item.epoch = -1;
+            item.max_timestamp = max_timestamp;
+            catalog.publish(&name, 0, &item).unwrap()
+        };
+        let branch = Uuid::new_v4().to_string();
+        assert_eq!(append(&root, 30), 0);
+        assert_eq!(append(&root, 20), 3);
+        create_branch(&url, &branch, ROOT, &name).unwrap();
+        let child = Catalog::open_branch(&url, "catalog-integration-test", &branch).unwrap();
+        assert_eq!(append(&root, 100), 6);
+        assert_eq!(append(&child, 60), 6);
+        let candidate = |catalog: &Catalog, from, ts| {
+            catalog
+                .timestamp_candidate(&name, 0, from, catalog.end(&name, 0).unwrap(), ts)
+                .unwrap()
+        };
+        assert_eq!(candidate(&root, 0, 20).unwrap().stored.base, 0);
+        assert_eq!(candidate(&child, 0, 50).unwrap().stored.base, 6);
+        assert!(candidate(&child, 0, 61).is_none());
+        assert_eq!(candidate(&root, 0, 61).unwrap().stored.base, 6);
+        root.connection()
+            .unwrap()
+            .execute(
+                "UPDATE kafka_diskless.batches SET max_timestamp = NULL
+             WHERE partition_id = $1 AND base_offset = 3",
+                &[&id],
+            )
+            .unwrap();
+        let legacy = candidate(&child, 0, 50).unwrap();
+        assert_eq!((legacy.stored.base, legacy.max_timestamp), (3, None));
+        child.backfill_timestamp(&legacy, 20).unwrap();
+        // Concurrent backfills of the same immutable payload are idempotent.
+        child.backfill_timestamp(&legacy, 20).unwrap();
+        assert_eq!(candidate(&child, 0, 50).unwrap().stored.base, 6);
+        assert_eq!(candidate(&root, 0, 50).unwrap().stored.base, 6);
+        assert!(candidate(&child, 0, 61).is_none());
     }
 
     #[test]

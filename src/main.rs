@@ -1,11 +1,10 @@
 mod broker;
-mod cluster;
 mod diskless;
+mod endpoint;
 mod groups;
 mod protocol;
-mod raft;
-mod replica;
 mod storage;
+mod wake;
 
 use broker::{Broker, Topic};
 use std::env;
@@ -24,7 +23,7 @@ fn invalid(message: &str) -> io::Error {
 struct Settings {
     listen: String,
     advertised: Option<String>,
-    cluster_config: Option<PathBuf>,
+    listeners: Vec<String>,
     diskless: bool,
     branch: String,
     data_dir: PathBuf,
@@ -35,7 +34,7 @@ impl Settings {
     fn parse() -> io::Result<Option<Self>> {
         let mut listen = "127.0.0.1:9092".to_owned();
         let mut advertised = None;
-        let mut cluster_config = None;
+        let mut listeners = Vec::new();
         let mut diskless = false;
         let mut branch = None;
         let mut data_dir = None;
@@ -48,7 +47,7 @@ impl Settings {
             }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       kafka-broker --license"
+                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       kafka-broker --license"
                 );
                 return Ok(None);
             }
@@ -61,7 +60,7 @@ impl Settings {
                 "--listen" => listen = value,
                 "--advertise" => advertised = Some(value),
                 "--branch" => branch = Some(value),
-                "--cluster-config" => cluster_config = Some(value.into()),
+                "--branch-listener" => listeners.push(value),
                 "--data-dir" => data_dir = Some(value.into()),
                 "--segment-bytes" => {
                     segment_bytes =
@@ -73,19 +72,19 @@ impl Settings {
                 _ => return Err(invalid(&format!("unknown option {option}"))),
             }
         }
-        if diskless && (cluster_config.is_some() || data_dir.is_some() || segment_bytes.is_some()) {
+        if diskless && (data_dir.is_some() || segment_bytes.is_some()) {
             return Err(invalid(
-                "--diskless uses PostgreSQL and Blob storage; omit cluster and local storage options",
+                "--diskless uses PostgreSQL and Blob storage; omit local storage options",
             ));
         }
-        if branch.is_some() && !diskless {
+        if (branch.is_some() || !listeners.is_empty()) && !diskless {
             return Err(invalid("--branch requires --diskless"));
         }
         Ok(Some(Self {
             diskless,
             branch: branch.unwrap_or_else(|| kafka_rust_core::branch::ROOT.to_owned()),
             advertised,
-            cluster_config,
+            listeners,
             listen,
             data_dir: data_dir.unwrap_or_else(|| PathBuf::from("data")),
             segment_bytes: segment_bytes.unwrap_or(128 * 1024 * 1024),
@@ -97,37 +96,50 @@ fn main() -> io::Result<()> {
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };
-    let listener = TcpListener::bind(&settings.listen)?;
-    let (node_id, advertised, broker) = if let Some(path) = &settings.cluster_config {
-        if settings.advertised.is_some() {
-            return Err(invalid(
-                "configure advertised endpoints in the cluster file",
-            ));
-        }
-        let config = cluster::ClusterConfig::read(path)?;
-        let node_id = config.node_id;
-        let advertised = config.own_advertisement().to_owned();
-        (
-            node_id,
-            advertised,
-            Broker::open_cluster(&settings.data_dir, settings.segment_bytes, config)?,
-        )
-    } else {
-        let advertised = settings.advertised.unwrap_or(settings.listen);
-        let (host, port) = cluster::endpoint(&advertised)?;
-        (
-            1,
-            advertised,
-            if settings.diskless {
-                Broker::open_diskless(host, port, &settings.branch)?
-            } else {
-                Broker::open(&settings.data_dir, settings.segment_bytes, host, port)?
-            },
-        )
-    };
-    let broker = Arc::new(broker);
+    let advertised = settings
+        .advertised
+        .unwrap_or_else(|| settings.listen.clone());
+    let mut endpoints = vec![(settings.branch, settings.listen, advertised)];
+    for spec in settings.listeners {
+        let mut fields = spec.split(',');
+        let (Some(branch), Some(bind), Some(advertise), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid("expected --branch-listener NAME,BIND,ADVERTISE"));
+        };
+        endpoints.push((branch.to_owned(), bind.to_owned(), advertise.to_owned()));
+    }
+    let mut listeners = Vec::new();
+    for (branch, bind, advertised) in endpoints {
+        let listener = TcpListener::bind(&bind)?;
+        let (host, port) = endpoint::endpoint(&advertised)?;
+        let broker = if settings.diskless {
+            Broker::open_diskless(host, port, &branch)?
+        } else {
+            Broker::open(&settings.data_dir, settings.segment_bytes, host, port)?
+        };
+        listeners.push((listener, advertised, Arc::new(broker)));
+    }
+    // Bind and validate the entire configuration before serving any branch.
+    let primary = listeners.remove(0);
+    for (listener, advertise, broker) in listeners {
+        thread::Builder::new().spawn(move || {
+            if let Err(e) = serve_listener(listener, advertise, broker) {
+                eprintln!("listener stopped: {e}");
+                std::process::exit(1);
+            }
+        })?;
+    }
+    serve_listener(primary.0, primary.1, primary.2)
+}
+
+fn serve_listener(
+    listener: TcpListener,
+    advertised: String,
+    broker: Arc<Broker>,
+) -> io::Result<()> {
     eprintln!(
-        "broker {node_id} listening on {}, advertising {advertised}",
+        "broker 1 listening on {}, advertising {advertised}",
         listener.local_addr()?
     );
     let active = Arc::new(AtomicUsize::new(0));

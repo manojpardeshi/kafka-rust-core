@@ -16,9 +16,31 @@ cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
 
 Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers can subscribe by topic or use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
 
-Before upgrading an existing diskless catalog, stop older brokers and CLI processes that use it. The first upgraded process migrates the catalog in a PostgreSQL transaction. Each existing root and branch log becomes partition 0, retaining its offsets, retry history and blob references. Branch and topic IDs survive the upgrade.
+Before upgrading an existing diskless catalog, stop older brokers and CLI processes that use it. The first upgraded process migrates the catalog in a PostgreSQL transaction. It adopts the last released catalog layout once and applies subsequent numbered migrations in order. An existing single-partition log becomes partition 0. Offsets, retry history and blob references are preserved. Branch and topic IDs survive the upgrade.
 
-The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Transactions and production Azure qualification are later release gates.
+The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Run `kbr gc` to reclaim unreachable payloads after the grace period. Use a private PostgreSQL connection for this slice. Transactions and production Azure qualification are later release gates.
+
+### Serve several branches and administer the catalog
+
+For an existing branch named `replay`, start both Kafka listeners in one broker process. Repeat `--branch-listener NAME,BIND,ADVERTISE` for other existing branches. Each listener advertises its own Kafka endpoint and cluster identity.
+
+```sh
+kafka-broker --diskless --listen 127.0.0.1:9092 \
+  --branch-listener replay,127.0.0.1:19092,127.0.0.1:19092
+```
+
+For operators without catalog credentials, run `kbr admin serve 127.0.0.1:19091` with the PostgreSQL and Blob settings on the service host. Provision a random bearer secret of at least 32 bytes in `KBR_ADMIN_TOKEN` on both ends. The client sets `KBR_ADMIN_ADDR=127.0.0.1:19091` and uses the regular `kbr` commands. For remote access, forward the loopback port over SSH. Possession of the token grants every supported administrative operation.
+
+```sh
+kbr branch create replay --from prod --topic orders
+kbr retention prod --topic orders --partition 0 --before 1000
+kbr branch delete replay
+kbr gc --min-age-seconds 3600
+```
+
+Retention moves a partition's earliest readable offset to a complete batch boundary. A surviving branch can still read its pinned prefix. Deletion removes the branch identity and its group state. Garbage collection removes an entire packed object only when no reachable batch uses it. GC uses a one-hour minimum object age by default, measured from catalog registration. The first sweep registers any previously unknown legacy upload under an owned generation. Retention and deletion apply immediately.
+
+Kafka magic-2 batches can use gzip, Snappy, LZ4 or Zstandard. An object holds up to 128 batches with a 4 MiB size target. A valid batch larger than 4 MiB gets its own object. Set `KAFKA_PACK_LINGER_MS` (0–250, default 3) to control the time spent waiting for concurrent writes to fill an object. A producer that waits for each acknowledgment before sending another batch offers fewer opportunities to pack. Compressed record bytes are stored in their original form. PostgreSQL indexes each new batch's maximum timestamp. The first timestamp search over older unindexed batches backfills their maxima as it reads them.
 
 ### Consumer groups in diskless mode
 
@@ -46,41 +68,11 @@ The broker listens on `127.0.0.1:9092`. For a client on another machine, set bot
 
 The listener uses plaintext. Each running broker needs an exclusive data directory. Reuse that directory on restart to recover cluster and topic IDs, record offsets, and data.
 
-## Run three brokers
-
-Each cluster member needs its own data directory, Kafka listener and internal Raft listener. The example below generates the three configurations for a single machine. Run it once from the repository root.
-
-```sh
-python3 - <<'PYTHON'
-from pathlib import Path
-import json, uuid
-root = Path("data/cluster")
-root.mkdir(parents=True, exist_ok=False)
-nodes = [dict(id=i, peer=f"127.0.0.1:{9400+i}", advertise=f"127.0.0.1:{9300+i}") for i in (1, 2, 3)]
-cluster = str(uuid.uuid4())
-for i in (1, 2, 3):
-    config = dict(cluster_id=cluster, node_id=i, min_insync_replicas=2, nodes=nodes)
-    (root / f"node-{i}.json").write_text(json.dumps(config, indent=2))
-PYTHON
-for i in 1 2 3; do
-  ./target/release/kafka-broker --cluster-config "data/cluster/node-$i.json" \
-    --listen "127.0.0.1:$((9300+i))" --data-dir "data/cluster/member-$i" &
-done
-```
-
-Bootstrap clients with `127.0.0.1:9301,127.0.0.1:9302,127.0.0.1:9303`. On a headless remote host, use SSH local forwards for all three advertised Kafka endpoints. Run the same commands with the same configurations and member directories to restart. Keep the plaintext peer listeners private.
-
-### Replication and durability
-
-The three static voters use one Rust Raft group for topic metadata and record batches. Its elected leader is the controller and leads every partition. All topics have three replicas. All members apply committed entries in order to local Kafka partition segments. Metadata reports the leader, its epoch and the current in-sync replica IDs. Leader reads require confirmation from a current quorum, and the fetch high watermark is the end of the partition's committed records.
-
-With `min_insync_replicas=2`, two durable voters can acknowledge an `acks=all` write. A single survivor loses write availability. Configuring three requires all three in-sync voters for that acknowledgment. All writes, including `acks=1`, use majority replication. A client that loses an acknowledgment should treat the outcome as uncertain.
-
-Use stable member identities and disks. This release keeps the full Raft history in memory and on disk, and rebuilds the derived partition segments from committed history at startup. It targets small clusters and bounded datasets. The diskless roadmap moves coordination to PostgreSQL and payloads to object storage.
+The three-voter Raft broker and its failover harness are archived in the [v0.2.0 runbook](https://github.com/manojpardeshi/kafka-rust-core/blob/v0.2.0/docs/run-broker.md).
 
 ## Client configuration
 
-Use Kafka Java client 4.4.0. Create topics explicitly with replication factor one in standalone mode and three in cluster mode. Set `enable.idempotence=false`, `compression.type=none`, and `acks=all` on producers. On consumers, use `assign` and `seek` with `enable.auto.commit=false`. The current interface supports API negotiation, topic metadata and creation, producing, fetching, and offset lookup.
+Use Kafka Java client 4.4.0. Create topics explicitly with replication factor one in standalone mode. Set `enable.idempotence=false`, `compression.type=none`, and `acks=all` on producers. On consumers, use `assign` and `seek` with `enable.auto.commit=false`. The current interface supports API negotiation, topic metadata and creation, producing, fetching, and offset lookup.
 
 Each partition stores Kafka magic-2 batches in offset-named segment files. Appends are serialized per partition. A successful acknowledged write has been synced to local disk. On startup, the broker verifies checksums, rebuilds the in-memory batch index, and discards an incomplete tail of the active segment. Corruption in a sealed segment fails recovery.
 
@@ -104,6 +96,6 @@ Send SIGKILL to the test broker, restart the same binary against its original da
 tests/interop/run.sh verify "$BROKER_ENDPOINT" "$TOPIC" "$CHECKPOINT"
 ```
 
-Run `tests/interop/cluster.sh` for the three-process leader failover, quorum loss, and replica rejoin test. See the [interoperability guide](../tests/interop/README.md) for separate phases against a remote cluster.
+See the [interoperability guide](../tests/interop/README.md) for stock-client acceptance workloads.
 
 Use a fresh topic and checkpoint for each run. Record `git rev-parse HEAD` on both machines to identify the exact build and harness.

@@ -98,11 +98,6 @@ fn prepare_batches(mut batches: &[u8], mut end: i64) -> io::Result<(Vec<Prepared
     Ok((prepared, end))
 }
 
-/// Validate the entire record set at the intended partition offset before replication.
-pub(crate) fn validate_append(batches: &[u8], end: i64) -> io::Result<()> {
-    prepare_batches(batches, end).map(|_| ())
-}
-
 impl Log {
     pub fn open(dir: &Path, segment_bytes: u64) -> io::Result<Self> {
         if segment_bytes == 0 {

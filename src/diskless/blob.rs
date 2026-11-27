@@ -1,4 +1,7 @@
+#[path = "cache.rs"]
+mod cache;
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::path::Path;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, RetryConfig};
@@ -15,14 +18,15 @@ const EMULATOR_KEY: &str =
 const EMULATOR_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
-pub(super) struct Blob {
+pub struct Blob {
     store: MicrosoftAzure,
+    cache: std::sync::Mutex<cache::Cache>,
     runtime: Runtime,
     identity: String,
 }
 
 impl Blob {
-    pub(super) fn open() -> io::Result<Self> {
+    pub fn open() -> io::Result<Self> {
         Self::open_with(|name| match env::var(name) {
             Ok(value) => Ok(Some(value)),
             Err(env::VarError::NotPresent) => Ok(None),
@@ -93,16 +97,17 @@ impl Blob {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         Ok(Self {
             store,
+            cache: Default::default(),
             runtime,
             identity: format!("azure:{account}:{endpoint}/{container}"),
         })
     }
 
-    pub(super) fn identity(&self) -> String {
+    pub fn identity(&self) -> String {
         self.identity.clone()
     }
 
-    pub(super) fn put_new(&self, key: &str, data: &[u8]) -> io::Result<()> {
+    pub fn put_new(&self, key: &str, data: &[u8]) -> io::Result<()> {
         let path = blob_path(key)?;
         self.runtime.block_on(async {
             let put = self.store.put_opts(
@@ -126,7 +131,70 @@ impl Blob {
         })
     }
 
-    pub(super) fn get(&self, key: &str) -> io::Result<Vec<u8>> {
+    pub fn get_range(&self, key: &str, start: u64, size: u64) -> io::Result<Vec<u8>> {
+        if let Some(data) = self.cache.lock().unwrap().get(key, start, size) {
+            return Ok(data.to_vec());
+        }
+        let path = blob_path(key)?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid("invalid Blob range"))?;
+        self.runtime.block_on(async {
+            let data =
+                tokio::time::timeout(OPERATION_TIMEOUT, self.store.get_range(&path, start..end))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "Azure Blob range read timed out")
+                    })?
+                    .map_err(|error| map_error(error, "Azure Blob range read failed"))?;
+            if data.len() as u64 != size {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated Blob range",
+                ));
+            }
+            self.cache
+                .lock()
+                .unwrap()
+                .insert(key, start, size, data.clone());
+            Ok(data.to_vec())
+        })
+    }
+
+    // Process the provider's paginated stream without buffering a container listing.
+    pub fn visit_prefix(
+        &self,
+        prefix: &str,
+        mut visit: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let path = blob_path(prefix)?;
+        let mut objects = self.store.list(Some(&path));
+        while let Some(item) = self
+            .runtime
+            .block_on(async { tokio::time::timeout(OPERATION_TIMEOUT, objects.try_next()).await })
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Azure Blob listing timed out"))?
+            .map_err(|error| map_error(error, "Azure Blob listing failed"))?
+        {
+            visit(item.location.as_ref())?;
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, key: &str) -> io::Result<()> {
+        let path = blob_path(key)?;
+        self.runtime.block_on(async {
+            match tokio::time::timeout(OPERATION_TIMEOUT, self.store.delete(&path)).await {
+                Ok(Ok(())) | Ok(Err(object_store::Error::NotFound { .. })) => Ok(()),
+                Ok(Err(error)) => Err(map_error(error, "Azure Blob deletion failed")),
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Azure Blob deletion timed out",
+                )),
+            }
+        })
+    }
+
+    pub fn get(&self, key: &str) -> io::Result<Vec<u8>> {
         let path = blob_path(key)?;
         self.runtime.block_on(async {
             let read = async { self.store.get(&path).await?.bytes().await };

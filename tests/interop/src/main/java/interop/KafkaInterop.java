@@ -45,8 +45,8 @@ public final class KafkaInterop {
         String bootstrap = args[1];
         String topic = args[2];
         Path checkpoint = Path.of(args[3]);
-        if (phase.startsWith("cluster-")) {
-            ClusterInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
+        if (phase.startsWith("codec-")) {
+            CompressionInterop.run(phase, bootstrap, topic);
             return;
         }
         if (phase.startsWith("crash-")) {

@@ -1,7 +1,6 @@
 use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -33,27 +32,26 @@ mod modern;
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(30);
-const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-// Fetch v6 uses topic names and predates incremental fetch sessions.
+// Produce and Fetch start with record batches. Fetch keeps topic names and uses full requests.
 const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
-    (ApiKey::Produce, 9, 9),
-    (ApiKey::Fetch, 6, 6),
-    (ApiKey::ListOffsets, 6, 6),
-    (ApiKey::Metadata, 12, 12),
+    (ApiKey::Produce, 3, 9),
+    (ApiKey::Fetch, 4, 10),
+    (ApiKey::ListOffsets, 1, 6),
+    (ApiKey::Metadata, 0, 12),
     (ApiKey::ApiVersions, 0, 4),
-    (ApiKey::CreateTopics, 7, 7),
+    (ApiKey::CreateTopics, 2, 7),
 ];
 
 const DISKLESS_APIS: &[(ApiKey, i16, i16)] = &[
-    (ApiKey::FindCoordinator, 4, 4),
-    (ApiKey::JoinGroup, 9, 9),
-    (ApiKey::SyncGroup, 5, 5),
-    (ApiKey::Heartbeat, 4, 4),
-    (ApiKey::LeaveGroup, 5, 5),
-    (ApiKey::OffsetCommit, 9, 9),
-    (ApiKey::OffsetFetch, 9, 9),
-    (ApiKey::InitProducerId, 2, 2),
+    (ApiKey::FindCoordinator, 0, 4),
+    (ApiKey::JoinGroup, 0, 9),
+    (ApiKey::SyncGroup, 0, 5),
+    (ApiKey::Heartbeat, 0, 4),
+    (ApiKey::LeaveGroup, 0, 5),
+    (ApiKey::OffsetCommit, 2, 9),
+    (ApiKey::OffsetFetch, 2, 9),
+    (ApiKey::InitProducerId, 0, 2),
     (ApiKey::ConsumerGroupHeartbeat, 0, 0),
 ];
 
@@ -134,7 +132,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             api,
             version,
             correlation_id,
-            &metadata(decode_body(&mut frame, version)?, broker)?,
+            &metadata(decode_metadata(&frame, version)?, version, broker)?,
         ),
         ApiKey::InitProducerId => {
             let request: InitProducerIdRequest = decode_body(&mut frame, version)?;
@@ -181,19 +179,19 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             api,
             version,
             correlation_id,
-            &fetch(decode_body(&mut frame, version)?, broker),
+            &fetch(decode_body(&mut frame, version)?, version, broker),
         ),
         ApiKey::ListOffsets => encode_response(
             api,
             version,
             correlation_id,
-            &list_offsets(decode_body(&mut frame, version)?, broker),
+            &list_offsets(decode_body(&mut frame, version)?, version, broker),
         ),
         ApiKey::FindCoordinator => encode_response(
             api,
             version,
             correlation_id,
-            &groups::find_coordinator(decode_body(&mut frame, version)?, broker),
+            &groups::find_coordinator(decode_body(&mut frame, version)?, version, broker),
         ),
         ApiKey::JoinGroup | ApiKey::SyncGroup | ApiKey::Heartbeat | ApiKey::LeaveGroup => {
             return classic::handle(api, version, correlation_id, &mut frame, broker);
@@ -208,7 +206,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             api,
             version,
             correlation_id,
-            &groups::offset_fetch(decode_body(&mut frame, version)?, broker),
+            &groups::offset_fetch(decode_body(&mut frame, version)?, version, broker),
         ),
         ApiKey::ConsumerGroupHeartbeat => encode_response(
             api,
@@ -227,6 +225,23 @@ fn decode_body<T: Decodable>(frame: &mut Bytes, version: i16) -> io::Result<T> {
         return Err(invalid_data("trailing bytes in Kafka request"));
     }
     Ok(request)
+}
+
+fn decode_metadata(frame: &Bytes, version: i16) -> io::Result<MetadataRequest> {
+    let decoded = decode_body(&mut frame.clone(), version);
+    let flags = if version <= 10 { 3 } else { 2 };
+    // librdkafka 2.16 leaves a four-byte placeholder for the compact null
+    // topic array on all-topic requests. Accept that exact body with no tags.
+    if decoded.is_err()
+        && version >= 9
+        && frame.len() == 4 + flags + 1
+        && frame.starts_with(&[0; 4])
+        && frame[4..4 + flags].iter().all(|flag| *flag <= 1)
+        && frame[4 + flags] == 0
+    {
+        return decode_body(&mut frame.slice(3..), version);
+    }
+    decoded
 }
 
 fn encode_response(
@@ -276,7 +291,11 @@ fn api_versions(unsupported_version: bool, diskless: bool) -> ApiVersionsRespons
         .with_api_keys(api_keys)
 }
 
-fn metadata(request: MetadataRequest, broker: &Broker) -> io::Result<MetadataResponse> {
+fn metadata(
+    request: MetadataRequest,
+    version: i16,
+    broker: &Broker,
+) -> io::Result<MetadataResponse> {
     let existing = broker
         .topics()
         .map_err(|code| io::Error::other(format!("metadata unavailable ({code})")))?;
@@ -284,6 +303,9 @@ fn metadata(request: MetadataRequest, broker: &Broker) -> io::Result<MetadataRes
     let metadata_for = |t: &Topic| topic_metadata(t, broker, &leadership);
     let topics = match request.topics {
         None => existing.iter().map(metadata_for).collect(),
+        Some(requested) if version == 0 && requested.is_empty() => {
+            existing.iter().map(metadata_for).collect()
+        }
         Some(requested) => requested
             .into_iter()
             .map(|topic| {
@@ -408,48 +430,76 @@ fn produce(request: ProduceRequest, broker: &Broker) -> ProduceResponse {
         None
     };
 
-    let topics = request
-        .topic_data
+    // Submit all partitions before awaiting replies so a single Produce request
+    // can share a durable upload even when it is the only client in the cluster.
+    let mut pending = Vec::new();
+    let mut records_to_append = Vec::new();
+    for topic in request.topic_data {
+        let mut partitions = Vec::new();
+        for partition in topic.partition_data {
+            let result = match (request_error, partition.records) {
+                (Some(error), _) => Err(error.code()),
+                (None, Some(records)) if !records.is_empty() => {
+                    records_to_append.push((
+                        topic.name.as_str().to_owned(),
+                        partition.index,
+                        records,
+                    ));
+                    Ok(())
+                }
+                _ => Err(ResponseError::InvalidRecord.code()),
+            };
+            partitions.push((partition.index, result));
+        }
+        pending.push((topic.name, partitions));
+    }
+    let mut appended = broker.submit(records_to_append).into_iter();
+    let topics = pending
         .into_iter()
-        .map(|topic| {
-            let partitions = topic
-                .partition_data
+        .map(|(name, partitions)| {
+            let responses = partitions
                 .into_iter()
-                .map(|partition| {
-                    let result = match (request_error, partition.records) {
-                        (Some(error), _) => Err(error.code()),
-                        (None, Some(records)) if !records.is_empty() => broker.append(
-                            topic.name.as_str(),
-                            partition.index,
-                            &records,
-                            request.acks,
-                        ),
-                        _ => Err(ResponseError::InvalidRecord.code()),
-                    };
+                .map(|(index, result)| {
                     let response = PartitionProduceResponse::default()
-                        .with_index(partition.index)
+                        .with_index(index)
                         .with_base_offset(-1);
-                    match result {
-                        Ok(offset) => response.with_base_offset(offset).with_log_start_offset(0),
-                        Err(error) => response.with_error_code(error),
+                    match result
+                        .and_then(|()| appended.next().unwrap())
+                        .and_then(|append| append.wait())
+                    {
+                        Ok(offset) => response.with_base_offset(offset).with_log_start_offset(-1),
+                        Err(code) => response.with_error_code(code),
                     }
                 })
                 .collect();
             TopicProduceResponse::default()
-                .with_name(topic.name)
-                .with_partition_responses(partitions)
+                .with_name(name)
+                .with_partition_responses(responses)
         })
         .collect();
     ProduceResponse::default().with_responses(topics)
 }
 
-fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
+fn fetch(request: FetchRequest, version: i16, broker: &Broker) -> FetchResponse {
+    // Epochs 0 and -1 are full requests. Returning session ID zero declines
+    // creation of an incremental session, so every positive epoch is unknown.
+    if version >= 7 && !matches!(request.session_epoch, -1 | 0) {
+        return FetchResponse::default()
+            .with_error_code(ResponseError::FetchSessionIdNotFound.code());
+    }
+    let epoch = broker.leadership().epoch;
     let max_bytes = (request.max_bytes.max(0) as usize).min(MAX_REQUEST_BYTES);
     let min_bytes = (request.min_bytes.max(0) as usize).min(max_bytes);
     let wait = Duration::from_millis(request.max_wait_ms.max(0) as u64).min(MAX_FETCH_WAIT);
     let deadline = Instant::now() + wait;
 
     loop {
+        // Register before observing any heads, closing the read-to-sleep race.
+        let ticket = broker.wake.observe(request.topics.iter().flat_map(|t| {
+            t.partitions
+                .iter()
+                .map(move |p| (t.topic.as_str().to_owned(), p.partition))
+        }));
         let mut remaining = max_bytes;
         let mut returned_data = false;
         let mut hit_limit = false;
@@ -471,6 +521,10 @@ fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
                             || partition.partition_max_bytes < 0
                         {
                             Err(ResponseError::InvalidRequest.code())
+                        } else if let Some(error) =
+                            leader_epoch_error(partition.current_leader_epoch, epoch)
+                        {
+                            Err(error.code())
                         } else {
                             broker.fetch(
                                 topic.topic.as_str(),
@@ -482,7 +536,7 @@ fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
                         let response =
                             PartitionData::default().with_partition_index(partition.partition);
                         match result {
-                            Ok((end, mut records)) => {
+                            Ok((start, end, mut records)) => {
                                 if returned_data && records.len() > limit {
                                     records = Vec::new();
                                     hit_limit = true;
@@ -492,7 +546,7 @@ fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
                                 response
                                     .with_high_watermark(end)
                                     .with_last_stable_offset(end)
-                                    .with_log_start_offset(0)
+                                    .with_log_start_offset(if version >= 5 { start } else { -1 })
                                     .with_records(Some(records.into()))
                             }
                             Err(error) => {
@@ -512,11 +566,21 @@ fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
         if has_errors || hit_limit || max_bytes - remaining >= min_bytes || time_left.is_zero() {
             return FetchResponse::default().with_responses(responses);
         }
-        thread::sleep(time_left.min(FETCH_POLL_INTERVAL));
+        ticket.wait(time_left);
     }
 }
 
-fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResponse {
+fn leader_epoch_error(requested: i32, current: i32) -> Option<ResponseError> {
+    if requested > current {
+        Some(ResponseError::UnknownLeaderEpoch)
+    } else if requested >= 0 && requested < current {
+        Some(ResponseError::FencedLeaderEpoch)
+    } else {
+        None
+    }
+}
+
+fn list_offsets(request: ListOffsetsRequest, version: i16, broker: &Broker) -> ListOffsetsResponse {
     let epoch = broker.leadership().epoch;
     let topics = request
         .topics
@@ -530,17 +594,15 @@ fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResp
                         || !matches!(request.isolation_level, 0 | 1)
                     {
                         Err(ResponseError::InvalidRequest.code())
-                    } else if partition.current_leader_epoch > epoch {
-                        Err(ResponseError::UnknownLeaderEpoch.code())
-                    } else if partition.current_leader_epoch >= 0
-                        && partition.current_leader_epoch < epoch
+                    } else if let Some(error) =
+                        leader_epoch_error(partition.current_leader_epoch, epoch)
                     {
-                        Err(ResponseError::FencedLeaderEpoch.code())
+                        Err(error.code())
                     } else {
                         match partition.timestamp {
                             -2 => broker
-                                .end_offset(topic.name.as_str(), partition.partition_index)
-                                .map(|_| (-1, 0)),
+                                .start_offset(topic.name.as_str(), partition.partition_index)
+                                .map(|start| (-1, start)),
                             -1 => broker
                                 .end_offset(topic.name.as_str(), partition.partition_index)
                                 .map(|end| (-1, end)),
@@ -558,7 +620,7 @@ fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResp
                         Ok((timestamp, offset)) => response
                             .with_timestamp(timestamp)
                             .with_offset(offset)
-                            .with_leader_epoch(epoch),
+                            .with_leader_epoch(if version >= 4 { epoch } else { -1 }),
                         Err(error) => response.with_error_code(error),
                     }
                 })

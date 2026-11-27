@@ -2,15 +2,15 @@
 
 **One topic, two different records at offset 42.** `kbr branch create` forks selected Kafka topics at their current ends or at one retained PostgreSQL commit time. One cutoff applies to every partition in those topics. Each partition keeps its own offsets. Point a stock Kafka client at the branch's listener to read the shared history and append an independent suffix under the same topic name.
 
-![Design preview showing production and a replay sharing orders through offset 41, writing different records at 42, and a planned branch deletion.](docs/assets/branch-preview.gif)
+![Design preview showing production and a replay sharing orders through offset 41, writing different records at 42, and branch deletion.](docs/assets/branch-preview.gif)
 
 In the writable-fork test, production and its branch shared the first 42 batches of `orders`. The fork issued **zero object-store requests**. After we killed and restarted both brokers, stock Kafka clients read `order-root` at offset 42 on production and `order-child` at offset 42 on the branch. [Measurements and reproduction](tests/interop/README.md#writable-branch-interoperability)
 
-The animation also previews branch deletion. Deletion and mirroring are on the [roadmap](ROADMAP.md).
+Delete a replay with `kbr branch delete incident-4521`. Mirroring an external Kafka cluster is on the [roadmap](ROADMAP.md).
 
 ## Fork a topic
 
-With a [diskless broker running](docs/run-broker.md#run-the-diskless-development-slice) on `127.0.0.1:9092` and an existing `orders` topic, run the following from the checkout with the same PostgreSQL and Blob settings. The CLI needs only the PostgreSQL connection.
+With a [diskless broker running](docs/run-broker.md#run-the-diskless-development-slice) on `127.0.0.1:9092` and an existing `orders` topic, run the following from the checkout with the same PostgreSQL and Blob settings. The CLI can use PostgreSQL directly or connect to the authenticated admin endpoint.
 
 ```sh
 cargo build --release --locked --bins
@@ -33,7 +33,7 @@ The fork includes whole batches whose publication transactions committed by that
 
 Two producers wrote to different partitions of the same topic while the branch was created. One cutoff gave `orders-a` ends of **12, 6, 0** and `orders-b` ends of **0, 1**. The branch wrote its first record at each of those offsets and copied **zero payload bytes** at fork time. [Measurements and reproduction](tests/interop/README.md#multi-partition-point-in-time-forks)
 
-PostgreSQL locks the selected source partitions in a stable order, resolves their offsets and publishes the branch and all partition mappings in one transaction. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
+PostgreSQL locks the selected source partitions in a stable order, resolves their offsets and publishes the branch and all partition mappings in one transaction. Reads below the cut follow the original blob references. New writes advance the selected partition and reference new payloads.
 
 Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hosted Kafka and fork selected topics from a retained mirror. Today the source is the Rust diskless broker. A replay that sends email or charges a card still needs sandbox credentials for those systems.
 
@@ -45,7 +45,7 @@ The same group committed offsets **4 and 5** on the parent and **6 and 7** on th
 
 ## Broker durability
 
-The first diskless slice uploads each batch to Azure Blob storage and publishes its offset through PostgreSQL. We killed the broker at the two points where a producer could reasonably be unsure whether its write succeeded. A stock Kafka Java 4.4.0 producer stayed alive while a fresh broker with an empty working directory recovered the topic.
+The diskless broker packs Kafka batches into immutable blobs and publishes their byte ranges and offsets through PostgreSQL. We killed the broker at the two points where a producer could reasonably be unsure whether its write succeeded. A stock Kafka Java 4.4.0 producer stayed alive while a fresh broker with an empty working directory recovered the topic.
 
 | When we killed the broker | What a fresh consumer saw before retry | What the original producer got |
 | --- | --- | --- |
@@ -56,8 +56,8 @@ In both runs the next write got offset 2. The final history contained three reco
 
 | Capability | Status |
 | --- | --- |
-| Multi-partition diskless topics, produce, fetch, offset lookup and idempotent retries | Tested on `main` with PostgreSQL and Azurite |
-| Disk-backed three-broker replication and leader failover | Shipped in [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
+| Multi-partition topics, compressed batches, indexed timestamp lookup and idempotent retries | Java and librdkafka interoperability with PostgreSQL and Azurite |
+| Disk-backed three-broker replication and leader failover | Archived at [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
 | Writable fork of selected root topics at their current ends or one retained commit time | Available on `main` with `kbr branch create [--at TIMESTAMP]` |
 | Branch-isolated consumer groups and durable offset commits | Tested with stock Java classic and KIP-848 consumers |
 | Historical group checkpoints, mirroring and the one-command demo | Planned for v0.3.0 |

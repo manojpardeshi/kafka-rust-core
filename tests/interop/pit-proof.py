@@ -144,7 +144,7 @@ def prove():
     # The checkpoint index being tested is deliberately absent from this query.
     assert re.fullmatch(r"[0-9T:Z.\-]+", cut)
     rows = query(f"""
-        SELECT t.name, p.partition_index, b.base_offset, b.record_count, b.object_key, b.size_bytes,
+        SELECT t.name, p.partition_index, b.base_offset, b.record_count, b.object_key, b.object_offset, b.size_bytes,
                pg_xact_commit_timestamp(b.xmin) <= '{cut}'::timestamptz
         FROM kafka_diskless.batches b JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id
         JOIN kafka_diskless.topics t ON t.id=p.topic_id
@@ -152,10 +152,10 @@ def prove():
     """).splitlines()
     expected = offsets(args.state.joinpath("witness.tsv").read_text().splitlines(), "\t")
     ends = dict.fromkeys(traffic_parts, 0)
-    keys = []
+    ranges = collections.defaultdict(list)
     shared_bytes = 0
     for row in rows:
-        name, index, base, count, key, size, by_cut = row.split("|")
+        name, index, base, count, key, start, size, by_cut = row.split("|")
         part = (name, int(index))
         assert int(base) == ends[part]
         ends[part] += int(count)
@@ -164,7 +164,16 @@ def prove():
             assert by_cut == ("t" if inherited else "f"), row
             if inherited:
                 shared_bytes += int(size)
-        keys.append(key)
+        assert int(size) > 0 and int(start) >= 0
+        ranges[key].append((int(start), int(start) + int(size)))
+    # Every byte of a producer object belongs to exactly one committed batch in
+    # this fixture. Overlapping or missing range assignments fail independently
+    # of whether a later Kafka client happens to read the corrupt range.
+    for segments in ranges.values():
+        boundary = 0
+        for start, end in sorted(segments):
+            assert start == boundary, segments
+            boundary = end
     assert all(ends[part] > expected[part] > 0 for part in active)
     assert all(ends[part] == end for part, end in stationary.items())
     if control:
@@ -188,8 +197,8 @@ def prove():
         method, path, status = match.groups()
         assert (method, status) == ("PUT", "201") and path.startswith(prefix), line
         observed.append(path[len(prefix):])
-    assert collections.Counter(observed) == collections.Counter(keys), "unexpected or missing Blob request"
-    print(f"PIT_PROOF cutoff_ends={expected} root_ends={ends} producer_puts={len(keys)} shared_bytes={shared_bytes} "
+    assert collections.Counter(observed) == collections.Counter(ranges.keys()), "unexpected or missing Blob request"
+    print(f"PIT_PROOF cutoff_ends={expected} root_ends={ends} producer_puts={len(ranges)} shared_bytes={shared_bytes} "
           "extra_blob_requests=0 child_manifest_rows=0 fork_payload_bytes_copied=0")
 
 

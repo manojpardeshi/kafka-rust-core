@@ -350,11 +350,12 @@ fn historical_fork_does_not_import_later_consumer_positions() {
     let (topic, partitions) = create_topic(&mut client, 1);
     let at = publish(&mut client, partitions[0], 3);
     let group = Uuid::new_v4().to_string();
+    let metadata: &[u8] = b"later\0";
     client
         .execute(
             "INSERT INTO kafka_diskless.group_offsets
-         SELECT cluster_id, $1, $2, 9, 2, 'later' FROM kafka_diskless.cluster WHERE singleton",
-            &[&group, &partitions[0]],
+         SELECT cluster_id, $1, $2, 9, 2, $3 FROM kafka_diskless.cluster WHERE singleton",
+            &[&group, &partitions[0], &metadata],
         )
         .unwrap();
     let historical = Uuid::new_v4().to_string();
@@ -375,8 +376,8 @@ fn historical_fork_does_not_import_later_consumer_positions() {
         (
             capped.get::<_, i64>(0),
             capped.get::<_, i32>(1),
-            capped.get::<_, &str>(2)
+            capped.get::<_, &[u8]>(2)
         ),
-        (3, -1, "later")
+        (3, -1, metadata)
     );
 }

@@ -37,8 +37,6 @@ jobs:
           cache-dependency-path: tests/interop/pom.xml
       - name: Verify stock Kafka client across a broker crash
         run: tests/interop/local.sh
-      - name: Verify leader failover, minority fencing and rejoin
-        run: tests/interop/cluster.sh
 
   diskless:
     runs-on: ubuntu-latest
@@ -66,6 +64,7 @@ jobs:
         env:
           KAFKA_DISKLESS_TEST_DATABASE_URL: postgresql://kafka:kafka-test@127.0.0.1:25432/catalog_test?sslmode=disable
         run: |
+          cargo test --locked --lib blob:: -- --include-ignored
           cargo test --locked --all-features diskless:: -- --include-ignored
           cargo test --locked --test branch_topics -- --include-ignored
       - name: Verify both diskless crash windows with a stock idempotent producer
@@ -80,3 +79,17 @@ jobs:
         run: tests/interop/writable-branch.sh --partitions
       - name: Verify isolated consumer groups and offset recovery after SIGKILL
         run: tests/interop/branch-groups.sh both
+
+      - name: Exercise librdkafka, compressed records, packed writes and fetch wakeups
+        run: |
+          python3 -m venv "$RUNNER_TEMP/kafka-python"
+          export KAFKA_TEST_PYTHON="$RUNNER_TEMP/kafka-python/bin/python"
+          "$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2
+          cargo build --release --locked --bins
+          for codec in none gzip snappy lz4 zstd; do
+            "$KAFKA_TEST_PYTHON" tests/interop/librdkafka.py --broker target/release/kafka-broker --compression "$codec"
+          done
+          "$KAFKA_TEST_PYTHON" tests/interop/packed-objects.py --broker target/release/kafka-broker
+          tests/interop/runtime-review.sh
+          cargo build --locked --features diskless-crash-tests --bins
+          "$KAFKA_TEST_PYTHON" tests/interop/packed-crash.py --broker target/debug/kafka-broker --kbr target/debug/kbr

@@ -5,7 +5,7 @@ resolver = "3"
 authors = ["Manoj Pardeshi"]
 edition = "2024"
 license = "MIT"
-rust-version = "1.99.1"
+rust-version = "1.97"
 
 [package]
 name = "kafka-rust-core"
@@ -28,14 +28,21 @@ path = "src/bin/kbr.rs"
 diskless-crash-tests = []
 
 [dependencies]
+r2d2 = "0.8"
+futures-util = "0.3"
 object_store = { version = "0.13", default-features = false, features = ["azure"] }
 tokio = { version = "1", features = ["rt", "time"] }
 postgres = { version = "0.19", features = ["with-uuid-1"] }
 sha2 = "0.10"
+subtle = "2"
 url = "2"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 crc32c = "0.6"
+flate2 = "1"
+snap = "1"
+lz4_flex = "0.13"
+zstd = "0.13"
 fs2 = "0.4"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client"] }
 serde = { version = "1", features = ["derive"] }

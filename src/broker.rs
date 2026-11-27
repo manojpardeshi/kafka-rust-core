@@ -1,7 +1,6 @@
-use crate::cluster::{ClusterConfig, Node};
-use crate::raft::Raft;
-use crate::replica::Replica;
+use crate::endpoint::Node;
 use crate::storage::Log;
+use crate::wake::Wake;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -266,11 +265,6 @@ fn lock_directory(dir: &Path) -> io::Result<File> {
 enum Mode {
     Diskless(Box<crate::diskless::Diskless>),
     Single(Single),
-    Cluster {
-        raft: Arc<Raft>,
-        replica: Arc<Replica>,
-        _lock: File,
-    },
 }
 
 pub struct Broker {
@@ -278,12 +272,27 @@ pub struct Broker {
     pub nodes: Vec<Node>,
     pub min_insync_replicas: usize,
     mode: Mode,
+    pub(crate) wake: Arc<Wake>,
 }
 
 pub struct Leadership {
     pub leader: i32,
     pub epoch: i32,
     pub isr: Vec<i32>,
+}
+
+pub(crate) enum Append {
+    Ready(i64),
+    Queued(crate::diskless::Pending),
+}
+
+impl Append {
+    pub fn wait(self) -> Result<i64, i16> {
+        match self {
+            Self::Ready(offset) => Ok(offset),
+            Self::Queued(pending) => pending.wait(),
+        }
+    }
 }
 
 impl Broker {
@@ -294,6 +303,7 @@ impl Broker {
             nodes: vec![Node { id: 1, host, port }],
             min_insync_replicas: 1,
             mode: Mode::Single(single),
+            wake: Arc::default(),
         })
     }
 
@@ -303,6 +313,7 @@ impl Broker {
             cluster_id: store.cluster_id().to_owned(),
             nodes: vec![Node { id: 1, host, port }],
             min_insync_replicas: 1,
+            wake: Wake::listen(&store.db)?,
             mode: Mode::Diskless(Box::new(store)),
         })
     }
@@ -325,50 +336,11 @@ impl Broker {
         }
     }
 
-    pub fn open_cluster(dir: &Path, segment_bytes: u64, config: ClusterConfig) -> io::Result<Self> {
-        crate::storage::ensure_directory(dir)?;
-        let lock = lock_directory(dir)?;
-        config.bind_directory(dir)?;
-        let raft = Raft::start(
-            dir,
-            config.node_id,
-            &config.consensus_key()?,
-            config.peers(),
-        )?;
-        let replica = Replica::open(
-            dir,
-            segment_bytes,
-            Arc::clone(&raft),
-            config.node_id,
-            config.min_insync_replicas,
-        )?;
-        Ok(Self {
-            cluster_id: config.cluster_id.clone(),
-            nodes: config.advertised_nodes()?,
-            min_insync_replicas: config.min_insync_replicas,
-            mode: Mode::Cluster {
-                raft,
-                replica,
-                _lock: lock,
-            },
-        })
-    }
-
     pub fn leadership(&self) -> Leadership {
-        match &self.mode {
-            Mode::Single(_) | Mode::Diskless(_) => Leadership {
-                leader: 1,
-                epoch: 0,
-                isr: vec![1],
-            },
-            Mode::Cluster { raft, .. } => {
-                let view = raft.view();
-                Leadership {
-                    leader: view.leader.unwrap_or(-1),
-                    epoch: i32::try_from(view.term).unwrap_or(i32::MAX),
-                    isr: view.isr,
-                }
-            }
+        Leadership {
+            leader: 1,
+            epoch: 0,
+            isr: vec![1],
         }
     }
 
@@ -376,7 +348,6 @@ impl Broker {
         match &self.mode {
             Mode::Single(s) => Ok(s.topics()),
             Mode::Diskless(s) => s.topics(),
-            Mode::Cluster { replica, .. } => Ok(replica.topics()),
         }
     }
 
@@ -384,15 +355,24 @@ impl Broker {
         match &self.mode {
             Mode::Single(s) => s.create(name, partitions, validate_only),
             Mode::Diskless(s) => s.create(name, partitions, validate_only),
-            Mode::Cluster { replica, .. } => replica.create(name, partitions, validate_only),
         }
     }
 
-    pub fn append(&self, name: &str, p: i32, data: &[u8], acks: i16) -> Result<i64, i16> {
+    pub fn submit(&self, requests: Vec<(String, i32, bytes::Bytes)>) -> Vec<Result<Append, i16>> {
         match &self.mode {
-            Mode::Single(s) => s.append(name, p, data),
-            Mode::Diskless(s) => s.append(name, p, data),
-            Mode::Cluster { replica, .. } => replica.append(name, p, data, acks),
+            Mode::Single(s) => requests
+                .into_iter()
+                .map(|(name, p, data)| {
+                    let offset = s.append(&name, p, &data)?;
+                    self.wake.signal(Some((&name, p)));
+                    Ok(Append::Ready(offset))
+                })
+                .collect(),
+            Mode::Diskless(s) => s
+                .submit(requests)
+                .into_iter()
+                .map(|r| r.map(Append::Queued))
+                .collect(),
         }
     }
 
@@ -402,11 +382,19 @@ impl Broker {
         p: i32,
         offset: i64,
         max_bytes: usize,
-    ) -> Result<(i64, Vec<u8>), i16> {
+    ) -> Result<(i64, i64, Vec<u8>), i16> {
         match &self.mode {
-            Mode::Single(s) => s.fetch(name, p, offset, max_bytes),
+            Mode::Single(s) => s
+                .fetch(name, p, offset, max_bytes)
+                .map(|(end, data)| (0, end, data)),
             Mode::Diskless(s) => s.fetch(name, p, offset, max_bytes),
-            Mode::Cluster { replica, .. } => replica.fetch(name, p, offset, max_bytes),
+        }
+    }
+
+    pub fn start_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
+        match &self.mode {
+            Mode::Single(s) => s.end_offset(name, p).map(|_| 0),
+            Mode::Diskless(s) => s.db.start_offset(name, p),
         }
     }
 
@@ -414,7 +402,6 @@ impl Broker {
         match &self.mode {
             Mode::Single(s) => s.end_offset(name, p),
             Mode::Diskless(s) => s.end_offset(name, p),
-            Mode::Cluster { replica, .. } => replica.end_offset(name, p),
         }
     }
 
@@ -422,7 +409,6 @@ impl Broker {
         match &self.mode {
             Mode::Single(s) => s.offset_at(name, p, timestamp),
             Mode::Diskless(s) => s.offset_at(name, p, timestamp),
-            Mode::Cluster { replica, .. } => replica.offset_at(name, p, timestamp),
         }
     }
 }

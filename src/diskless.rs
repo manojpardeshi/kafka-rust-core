@@ -1,23 +1,26 @@
 //! Payloads become visible only through a committed PostgreSQL manifest entry.
-mod blob;
+mod packing;
+mod pins;
+pub(crate) use packing::Pending;
 pub(crate) mod catalog;
 
 use crate::broker::Topic;
 use crate::storage::batch;
-use blob::Blob;
+use bytes::Bytes;
 use catalog::{BatchRef, Catalog, Stored};
+use kafka_rust_core::blob::Blob;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::io;
-use uuid::Uuid;
+use std::sync::Arc;
 
 const STORAGE_ERROR: i16 = 56;
 
 pub struct Diskless {
-    blobs: Blob,
-    pub(crate) db: Catalog,
-    #[cfg(feature = "diskless-crash-tests")]
-    pause: Option<String>,
+    blobs: Arc<Blob>,
+    pub(crate) db: Arc<Catalog>,
+    packer: packing::Packer,
+    readers: Arc<pins::Pins>,
 }
 
 fn io_failure(e: io::Error) -> i16 {
@@ -33,8 +36,8 @@ impl Diskless {
                 "KAFKA_POSTGRES_URL is required",
             )
         })?;
-        let blobs = Blob::open()?;
-        let db = Catalog::open_branch(&url, &blobs.identity(), branch)?;
+        let blobs = Arc::new(Blob::open()?);
+        let db = Arc::new(Catalog::open_branch(&url, &blobs.identity(), branch)?);
         #[cfg(feature = "diskless-crash-tests")]
         let pause = env::var("KAFKA_TEST_PAUSE_AT").ok();
         #[cfg(feature = "diskless-crash-tests")]
@@ -47,11 +50,19 @@ impl Diskless {
                 "unknown test pause boundary",
             ));
         }
+        let readers = pins::Pins::new(&url)?;
+        let packer = packing::Packer::open(
+            db.clone(),
+            blobs.clone(),
+            readers.clone(),
+            #[cfg(feature = "diskless-crash-tests")]
+            pause,
+        )?;
         Ok(Self {
             blobs,
             db,
-            #[cfg(feature = "diskless-crash-tests")]
-            pause,
+            packer,
+            readers,
         })
     }
 
@@ -71,10 +82,29 @@ impl Diskless {
         self.db.init_producer()
     }
 
-    pub fn append(&self, name: &str, partition: i32, data: &[u8]) -> Result<i64, i16> {
+    pub fn submit(&self, requests: Vec<(String, i32, Bytes)>) -> Vec<Result<Pending, i16>> {
+        let mut jobs = Vec::new();
+        let replies = requests
+            .into_iter()
+            .map(|(name, partition, data)| {
+                let (job, pending) = self.prepare(name, partition, data)?;
+                jobs.push(job);
+                Ok(pending)
+            })
+            .collect();
+        self.packer.enqueue(jobs);
+        replies
+    }
+
+    fn prepare(
+        &self,
+        name: String,
+        partition: i32,
+        data: Bytes,
+    ) -> Result<(packing::Job, Pending), i16> {
         // Reject unknown partitions before uploading an object. Publication rechecks the head.
-        self.db.end(name, partition)?;
-        let summary = batch::validate(data, |_, _| ()).map_err(|e| {
+        self.db.end(&name, partition)?;
+        let summary = batch::validate(&data, |_, _| ()).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 76i16
             } else {
@@ -82,44 +112,24 @@ impl Diskless {
             }
         })?;
         let batch = BatchRef {
-            key: format!("{}/{}.batch", self.cluster_id(), Uuid::new_v4()),
-            digest: Sha256::digest(data).into(),
+            key: String::new(),
+            object_offset: 0,
+            max_timestamp: summary.max_timestamp,
+            digest: Sha256::digest(&data).into(),
             size: i32::try_from(data.len()).map_err(|_| 10i16)?,
             count: summary.count,
             producer_id: i64::from_be_bytes(data[43..51].try_into().unwrap()),
             epoch: i16::from_be_bytes(data[51..53].try_into().unwrap()),
             sequence: i32::from_be_bytes(data[53..57].try_into().unwrap()),
         };
-        self.blobs.put_new(&batch.key, data).map_err(io_failure)?;
-        #[cfg(feature = "diskless-crash-tests")]
-        self.at_boundary("after-upload", &batch);
-        let offset = self.db.publish(name, partition, &batch)?;
-        #[cfg(feature = "diskless-crash-tests")]
-        {
-            eprintln!(
-                "DISKLESS_PUBLISHED pid={} epoch={} sequence={} base={offset}",
-                batch.producer_id, batch.epoch, batch.sequence
-            );
-            self.at_boundary("after-commit", &batch);
-        }
-        Ok(offset)
-    }
-
-    #[cfg(feature = "diskless-crash-tests")]
-    fn at_boundary(&self, boundary: &str, b: &BatchRef) {
-        if b.sequence == 1 && self.pause.as_deref() == Some(boundary) {
-            eprintln!(
-                "DISKLESS_PAUSED {boundary} pid={} epoch={} sequence={} object={}",
-                b.producer_id, b.epoch, b.sequence, b.key
-            );
-            loop {
-                std::thread::park();
-            }
-        }
+        Ok(packing::Packer::job(name, partition, batch, data))
     }
 
     fn read(&self, item: &Stored) -> Result<Vec<u8>, i16> {
-        let mut data = self.blobs.get(&item.key).map_err(io_failure)?;
+        let mut data = self
+            .blobs
+            .get_range(&item.key, item.object_offset as u64, item.size as u64)
+            .map_err(io_failure)?;
         if data.len() != item.size as usize
             || data.len() < 61
             || Sha256::digest(&data)[..] != item.digest
@@ -137,13 +147,14 @@ impl Diskless {
         p: i32,
         offset: i64,
         max_bytes: usize,
-    ) -> Result<(i64, Vec<u8>), i16> {
-        let (end, refs) = self.db.refs(name, p, offset, max_bytes)?;
+    ) -> Result<(i64, i64, Vec<u8>), i16> {
+        let _reader = self.readers.pin().map_err(io_failure)?;
+        let (start, end, refs) = self.db.visible_refs(name, p, offset, max_bytes)?;
         let mut records = Vec::new();
         for item in refs {
             records.extend(self.read(&item)?);
         }
-        Ok((end, records))
+        Ok((start, end, records))
     }
 
     pub fn end_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
@@ -151,31 +162,40 @@ impl Diskless {
     }
 
     pub fn offset_at(&self, name: &str, p: i32, timestamp: i64) -> Result<(i64, i64), i16> {
+        let _reader = self.readers.pin().map_err(io_failure)?;
         let end = self.end_offset(name, p)?;
-        let mut offset = 0;
-        while offset < end {
-            let (_, refs) = self.db.refs(name, p, offset, 1024 * 1024)?;
-            if refs.is_empty() {
+        let mut from = 0;
+        while let Some(candidate) = self.db.timestamp_candidate(name, p, from, end, timestamp)? {
+            let base = candidate.stored.base;
+            let bytes = self.read(&candidate.stored)?;
+            let mut found = None;
+            let summary = batch::validate(&bytes, |delta, ts| {
+                if ts >= timestamp && found.is_none() {
+                    found = Some((ts, delta));
+                }
+            })
+            .map_err(|_| STORAGE_ERROR)?;
+            if summary.count != candidate.count
+                || candidate
+                    .max_timestamp
+                    .is_some_and(|max| max != summary.max_timestamp)
+            {
                 return Err(STORAGE_ERROR);
             }
-            for item in refs {
-                if item.base >= end {
-                    return Ok((-1, -1));
-                }
-                let bytes = self.read(&item)?;
-                let mut found = None;
-                let summary = batch::validate(&bytes, |delta, ts| {
-                    if ts >= timestamp && found.is_none() {
-                        found = Some((ts, item.base + i64::from(delta)));
-                    }
-                })
-                .map_err(|_| STORAGE_ERROR)?;
-                if let Some(pair) = found {
-                    return Ok(pair);
-                }
-                offset = item.base + i64::from(summary.count);
+            if candidate.max_timestamp.is_none() {
+                self.db
+                    .backfill_timestamp(&candidate, summary.max_timestamp)?;
             }
+            if let Some((ts, delta)) = found {
+                return Ok((ts, base.checked_add(i64::from(delta)).ok_or(STORAGE_ERROR)?));
+            }
+            from = base
+                .checked_add(i64::from(candidate.count))
+                .ok_or(STORAGE_ERROR)?;
         }
         Ok((-1, -1))
     }
 }
+
+#[cfg(test)]
+mod object_tests;
