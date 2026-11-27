@@ -214,7 +214,7 @@ The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https
 
 ## Point-in-time forks
 
-Use `kbr branch create REPLAY --from prod --topic TOPIC --at TIMESTAMP` for a retained root topic. Repeat `--topic` to select multiple topics. Each topic currently has one partition. Supply an RFC 3339 timestamp with a timezone. PostgreSQL commit times have microsecond precision. The fork includes complete batches committed at or before the cutoff and lets the child write independently at the resulting exclusive end. Omitting `--at` forks the current head.
+Use `kbr branch create REPLAY --from prod --topic TOPIC --at TIMESTAMP` for a retained root topic. Repeat `--topic` to select multiple topics. The CLI includes all partitions of each selected topic. Supply an RFC 3339 timestamp with a timezone. PostgreSQL commit times have microsecond precision. The fork includes complete batches committed at or before the cutoff and lets the child write independently at the resulting exclusive end. Omitting `--at` forks the current partition heads.
 
 Start PostgreSQL with `track_commit_timestamp=on` for historical forks. The test Compose file sets it. Existing installations can check the setting with `SHOW track_commit_timestamp`. Changing this PostgreSQL setting requires a server restart. When upgrading an existing topic, the broker establishes a baseline at the current head. Earlier publications have no recorded time in the branch catalog. Future cutoffs and cutoffs before available history return an error. [PostgreSQL commit timestamp functions](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-COMMIT-TIMESTAMP)
 
@@ -247,7 +247,7 @@ During ingestion and fork creation, the trace contained **15 root uploads, zero 
 
 ## Multi-topic point-in-time forks
 
-Repeat `--topic` to put several one-partition topics behind one branch listener. The CLI reports the exclusive offset for each topic. The cutoff must fall within the recorded history of every selected topic. An empty partition that existed at the cutoff has end offset 0. A missing topic or an unavailable cutoff aborts the entire fork.
+Repeat `--topic` to put several topics behind one branch listener. The CLI reports each partition's exclusive end. The cutoff must fall within the recorded history of every selected partition. An empty partition that existed at the cutoff has end offset 0. A missing topic or an unavailable cutoff aborts the entire fork.
 
 ```sh
 kbr branch create before-deploy --from prod \
@@ -271,3 +271,29 @@ On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 connected over T
 The root heads had already reached 15, 8 and 0 when the CLI started. The child exposed exactly the three selected topics and left the root's keys, values and ends intact. The unselected control topic stayed on the root with one record.
 
 **Zero payload bytes copied.** The inherited batches totaled 2,145 bytes. From before ingestion until both producers stopped, the Blob access trace contained exactly 33 successful PUTs, one for each root object (21 + 11 + 1 control). There were zero other requests. The branch catalog contained three topic mappings and zero child batch rows before the audit wrote to it.
+
+## Multi-partition point-in-time forks
+
+With the PostgreSQL and Azurite test services configured above, run:
+
+```sh
+tests/interop/writable-branch.sh --partitions
+```
+
+Two stock Java producers write through separate root broker processes to partitions 0 and 1 of the same topic. A second topic has one empty partition and one seeded partition. The test captures all five exclusive ends and one PostgreSQL timestamp while holding shared locks on the selected heads. It waits for both active partitions to advance, then queues the CLI and both publishing sessions before releasing the locks. Fresh Kafka clients check topic membership, partition IDs, offsets, keys, values, timestamps and ordered headers. The child writes to every partition at its recorded end.
+
+### Headless M2 Pro multi-partition result
+
+The headless mini ran native arm64 binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0. Stock Kafka Java 4.4.0 clients on JDK 21 connected from a separate Mac over Thunderbolt SSH forwards. The common cutoff was **2026-11-27T21:28:39.809185Z**. [Native build and test source](https://github.com/manojpardeshi/kafka-rust-core/commit/ca6fc077a44dbf5eae5a36bd310f21907bf327bc)
+
+| Topic | Partition | Root end at cutoff | Records inherited | First child write | Final root end |
+| --- | ---: | ---: | --- | ---: | ---: |
+| `orders-a` | 0 | 12 | 0–11 | 12 | 24 |
+| `orders-a` | 1 | 6 | 0–5 | 6 | 12 |
+| `orders-a` | 2 | 0 | Empty | 0 | 0 |
+| `orders-b` | 0 | 0 | Empty | 0 | 0 |
+| `orders-b` | 1 | 1 | 0 | 1 | 1 |
+
+By the time the CLI started, the two active root partitions had reached ends 18 and 9. Every inherited batch’s publication transaction committed at or before the cutoff. Every later batch was absent from the branch. The unselected control topic remained accessible only on the root.
+
+The inherited batches totaled **2,835 bytes**. During ingestion and fork creation, the Azurite trace contained exactly **38 PUTs** matching the 38 root objects, including the control record. There were **zero additional Blob requests**, **zero child batch rows** before the child’s first write, and **zero payload bytes copied by the fork**.
