@@ -1,30 +1,31 @@
 # Git branches for Kafka
 
-At 09:00, a bad deploy starts writing incorrect orders. You want to run the fixed consumer against the stream it would have seen at 08:59. **kafka-rust-core is building writable, point-in-time branches for that replay.** Fork one topic or a whole mirrored cluster, give the consumer a branch bootstrap address, and throw the branch away when the test is over.
+**One topic, two different records at offset 42.** `kbr branch create` forks a one-partition topic at its current end. Point a stock Kafka client at the branch's listener to read the shared history and append an independent suffix under the same topic name.
 
-**Project status:** The diskless Rust broker runs today. Branches, mirror mode and the `kbr` CLI are the next milestone. The animation illustrates the proposed behavior.
+![Design preview showing production and a replay sharing orders through offset 41, writing different records at 42, and a planned branch deletion.](docs/assets/branch-preview.gif)
 
-![Design preview. Production and an incident branch share orders through offset 41. Production writes C at offset 42 while the branch writes a correction at its own offset 42. Deleting the branch preserves production's history.](docs/assets/branch-preview.gif)
+On a headless M2 Pro, production and its branch shared the first 42 batches of `orders`. The fork issued **zero object-store requests**. After we killed and restarted both brokers, stock Kafka clients read `order-root` at offset 42 on production and `order-child` at offset 42 on the branch. [Measurements and reproduction](tests/interop/README.md#writable-branch-interoperability)
 
-## The workflow we're building
+The animation also previews branch deletion. Historical forks, deletion and mirroring are on the [roadmap](ROADMAP.md).
+
+## Fork a topic
+
+With a [diskless broker running](docs/run-broker.md#run-the-diskless-development-slice) on `127.0.0.1:9092` and an existing `orders` topic, run the following from the checkout with the same PostgreSQL and Blob settings. The CLI needs only the PostgreSQL connection.
 
 ```sh
-# Proposed CLI. Fork the orders topic at a retained point in the mirror's history.
-kbr branch create incident-4521 --from prod --topic orders --at 2026-11-27T09:00:00Z
-
-# Point a stock Kafka client at the bootstrap address returned by create.
-kafka-console-consumer.sh --bootstrap-server localhost:19092 \
-  --topic orders --from-beginning
-
-# Run the fixed consumer, write test events, then discard the replay.
-kbr branch delete incident-4521
+cargo build --release --locked --bins
+./target/release/kbr branch create incident-4521 --from prod --topic orders
+./target/release/kafka-broker --diskless --branch incident-4521 \
+  --listen 127.0.0.1:19092 --advertise 127.0.0.1:19092
 ```
 
-The design shares immutable record batches already in object storage. Creating a branch records where each partition forked. Production and the branch can then append different records at the same next offset. **Zero payload bytes copied at fork** is the acceptance target. Mirroring the source, retaining shared history, and writing new branch records all have a cost.
+Use `127.0.0.1:19092` as the replay application's `bootstrap.servers`. The original producer keeps writing to `127.0.0.1:9092`. Each listener advertises its own address. Consumers currently use explicit partition assignment.
 
-Mirror mode is the intended way to try this with an existing MSK, Confluent, or self-hosted Kafka cluster. Keep producing to your cluster. Import the selected topics once, follow new records, and fork the retained mirror for a pull request, an incident replay, or a backfill rehearsal. A branch isolates stream writes and consumer offsets. A consumer that sends email or charges a card still needs sandbox credentials for those systems.
+PostgreSQL records the source topic ID and the exclusive fork offset in one transaction with the same partition lock used by writers. Reads below the cut follow the original blob references. New writes advance the head of the selected branch and publish new objects.
 
-## What you can run today
+Planned mirror mode will let teams keep producing to MSK, Confluent, or self-hosted Kafka and fork selected topics from a retained mirror. Today the source is the Rust diskless broker. Consumer-group offsets are a later milestone. A replay that sends email or charges a card still needs sandbox credentials for those systems.
+
+## Broker durability
 
 The first diskless slice uploads each batch to Azure Blob storage and publishes its offset through PostgreSQL. We killed the broker at the two points where a producer could reasonably be unsure whether its write succeeded. A stock Kafka Java 4.4.0 producer stayed alive while a fresh broker with an empty working directory recovered the topic.
 
@@ -39,7 +40,8 @@ In both runs the next write got offset 2. The final history contained three reco
 | --- | --- |
 | One-partition diskless topics, produce, fetch, offset lookup and idempotent retries | Tested on `main` with PostgreSQL and Azurite |
 | Disk-backed three-broker replication and leader failover | Shipped in [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
-| Writable branches, group-offset isolation, mirroring and the one-command demo | Planned for v0.3.0 |
+| Writable fork of one root topic at its current end | Available on `main` with `kbr branch create` |
+| Historical forks, group-offset isolation, mirroring and the one-command demo | Planned for v0.3.0 |
 | Schema-aware masked branches | Planned for v0.4.0 |
 
 [Run the broker](docs/run-broker.md) · [Branch design and release gates](ROADMAP.md) · [MIT license](LICENSE)

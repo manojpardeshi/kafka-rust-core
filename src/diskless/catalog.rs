@@ -485,6 +485,81 @@ mod tests {
 
     #[test]
     #[ignore = "set KAFKA_DISKLESS_TEST_DATABASE_URL to a disposable PostgreSQL database"]
+    fn fork_waits_for_an_inflight_multi_record_append() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let store = "catalog-integration-test";
+        let writer = Catalog::open(&url, store).unwrap();
+        let name = Uuid::new_v4().to_string();
+        let branch = Uuid::new_v4().to_string();
+        let empty_branch = Uuid::new_v4().to_string();
+        writer.create(&name, false).unwrap();
+        assert_eq!(
+            create_branch(&url, &empty_branch, ROOT, &name)
+                .unwrap()
+                .fork_offset,
+            0
+        );
+        let (producer, _) = writer.init_producer().unwrap();
+        let mut lock_client = connect(&config(&url).unwrap()).unwrap();
+        let writer_pid: i32 = writer
+            .connection()
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .unwrap()
+            .get(0);
+        let wait_for_waiter = |tx: &mut Transaction<'_>, blocker: i32| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+                     AND $1 = ANY(pg_blocking_pids(pid)))",
+                        &[&blocker],
+                    )
+                    .unwrap()
+                    .get(0);
+                if waiting {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no session waiting on {blocker}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        thread::scope(|scope| {
+            // Hold the producer lock to stop publish after it has locked the partition.
+            let mut lock = lock_client.transaction().unwrap();
+            let blocker: i32 = lock.query_one(
+                "SELECT pg_backend_pid() FROM kafka_diskless.producers WHERE id = $1 FOR UPDATE",
+                &[&producer],
+            ).unwrap().get(0);
+            let append = scope.spawn(|| writer.publish(&name, &batch(producer, 0, 42, 7)));
+            wait_for_waiter(&mut lock, blocker);
+            let fork = scope.spawn(|| create_branch(&url, &branch, ROOT, &name));
+            wait_for_waiter(&mut lock, writer_pid);
+            lock.commit().unwrap();
+
+            assert_eq!(append.join().unwrap(), Ok(0));
+            assert_eq!(fork.join().unwrap().unwrap().fork_offset, 42);
+        });
+        let child = Catalog::open_branch(&url, store, &branch).unwrap();
+        let (end, refs) = child.refs(&name, 41, 1).unwrap();
+        assert_eq!((end, refs.len(), refs[0].base), (42, 1, 0));
+        let empty = Catalog::open_branch(&url, store, &empty_branch).unwrap();
+        assert!(empty.refs(&name, 0, 1).unwrap().1.is_empty());
+        let (empty_pid, _) = empty.init_producer().unwrap();
+        assert_eq!(empty.publish(&name, &batch(empty_pid, 0, 1, 9)), Ok(0));
+        assert_eq!(
+            child.publish(&name, &batch(empty_pid, 0, 1, 9)),
+            Err(ResponseError::UnknownProducerId.code())
+        );
+    }
+
+    #[test]
+    #[ignore = "set KAFKA_DISKLESS_TEST_DATABASE_URL to a disposable PostgreSQL database"]
     fn fork_shares_exactly_its_committed_prefix() {
         let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
         let store = "catalog-integration-test";

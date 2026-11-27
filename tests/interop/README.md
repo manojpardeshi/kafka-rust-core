@@ -172,9 +172,11 @@ tests/interop/run.sh cluster-audit "$bootstrap" "$topic" "$checkpoint"
 
 ## Writable branch interoperability
 
-The Kafka 4.4.0 Java client creates a one-partition topic on the root and seeds offsets 0–41 with idempotence enabled. After the fork, a separate client connects to the child using the same topic name and verifies every inherited key, value, and ordered header. Each endpoint advertises only its own address and reports distinct cluster and topic IDs. Separate idempotent producers append to each endpoint. The root appends at offset 42 while the child's end remains 42. The child then appends its own record at 42. Both report beginning 0 and end 43, with their own key, value, and headers at offset 42. After a broker SIGKILL and restart, fresh clients read all 43 records from each endpoint and verify the saved IDs.
+The Kafka 4.4.0 Java client creates a one-partition topic on the root and seeds offsets 0–41 with idempotence enabled. After the fork, a separate client connects to the child using the same topic name and verifies every inherited key, value, and ordered header. Each endpoint advertises only its own address and reports distinct cluster and topic IDs. Separate idempotent producers append to each endpoint. The root appends at offset 42 while the child's end remains 42. The child then appends its own record at 42. Both report beginning 0 and end 43, with their own key, value, and headers at offset 42. After both broker processes receive SIGKILL and restart, fresh clients read all 43 records from each endpoint and verify the saved IDs.
 
-Run [writable-branch.sh](writable-branch.sh) to orchestrate the scenario, or drive the client phases against an externally managed broker. Use a fresh topic and checkpoint path. The root and child endpoints must match the addresses advertised to the client.
+After provisioning the disposable Compose services and exporting the PostgreSQL and Blob settings described under [diskless crash recovery](#diskless-crash-recovery), run `tests/interop/writable-branch.sh`. The script checks that Azurite logged both uploads and reads during seeding, then compares the access log before and after `kbr branch create`. For a separate Azurite process, set `KAFKA_BRANCH_AZURITE_LOG` to its access log. Keep the store quiet during the measurement.
+
+To run the client phases against externally managed brokers, follow the example below. Use a fresh topic and checkpoint path. The root and child endpoints must match the addresses advertised to the client.
 
 ```sh
 scratch=$(mktemp -d)
@@ -185,8 +187,27 @@ topic="orders-${scratch##*.}"
 checkpoint="$scratch/checkpoint.properties"
 
 tests/interop/run.sh branch-seed "$root_endpoint" "$topic" "$checkpoint"
-# Fork the seeded topic at its current end and serve the child endpoint.
+# On the broker host, with the broker configuration exported:
+./target/release/kbr branch create incident-4521 --from prod --topic "$topic"
+./target/release/kafka-broker --diskless --branch incident-4521 \
+  --listen "$child_endpoint" --advertise "$child_endpoint" &
 tests/interop/run.sh branch-diverge "$root_endpoint,$child_endpoint" "$topic" "$checkpoint"
-# SIGKILL the broker and restart it with the same catalog, object store, and endpoints.
+# SIGKILL both brokers and restart each with its original branch, store and endpoint.
 tests/interop/run.sh branch-audit "$root_endpoint,$child_endpoint" "$topic" "$checkpoint"
 ```
+
+### M2 Pro branch acceptance
+
+The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https://github.com/manojpardeshi/kafka-rust-core/commit/874eaf28d32e4d3f7dfa321692966106327db9b9). On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 used two SSH forwards over Thunderbolt to reach the headless mini. PostgreSQL 17.12 (fsync on) and Azurite 3.35.0 stayed online through both broker kills.
+
+| Observation for topic `orders`, partition 0 | `prod` | `incident-4521` |
+| --- | --- | --- |
+| Shared history | Offsets 0–41 | Same keys, values and ordered headers |
+| Idempotent producer acknowledgment | 42 | 42 |
+| Value read at offset 42 after restart | `order-root` | `order-child` |
+| End offset after restart | 43 | 43 |
+| Stored batch rows after both writes | 43 | 1 |
+
+**Fork measurement.** Seeding the 2,068,700-byte prefix generated 42 batch PUTs and 42 batch GETs. We captured the dedicated Azurite access log immediately before and after running `kbr` with only PostgreSQL configured. Both captures were byte-for-byte identical (15,101 bytes, SHA-256 `57c09b953174b44065fccdd8757c62e3f22cbb424b8c0566c07a8450a8f3e051`). The total batch-row count stayed at 42, with zero child rows. The subsequent child write created its first batch object.
+
+**Recovery.** Both broker processes received SIGKILL. Replacements started from fresh, empty, read-only working directories. A new client JVM read all 43 records on each endpoint, checked keys, values and ordered headers, and confirmed that both cluster IDs and both topic IDs survived. Each endpoint advertised only its own listener.
