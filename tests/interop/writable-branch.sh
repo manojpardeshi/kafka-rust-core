@@ -64,8 +64,18 @@ trace() {
 cargo build --manifest-path "$root/Cargo.toml" --target-dir "$root/target" --locked --bins
 start prod "$parent_endpoint" original
 trace >"$work/initial"
-if [[ ${1:-} == --at ]]; then
-  "$here/run.sh" pit-write "$parent_endpoint" "$topic" "$checkpoint" >"$work/producer.log" 2>&1 &
+if [[ ${1:-} == --at || ${1:-} == --multi ]]; then
+  phase=pit
+  writers=$parent_endpoint
+  proof=(python3 "$here/pit-proof.py")
+  if [[ $1 == --multi ]]; then
+    phase=multi
+    second_endpoint=127.0.0.1:$((base + 2))
+    start prod "$second_endpoint" second
+    writers="$parent_endpoint,$second_endpoint"
+    proof+=(--multi)
+  fi
+  "$here/run.sh" "$phase-write" "$writers" "$topic" "$checkpoint" >"$work/producer.log" 2>&1 &
   writer=$!
   for ((i=0; i<600; i++)); do
     [[ ! -f $checkpoint.ready ]] || break
@@ -74,15 +84,15 @@ if [[ ${1:-} == --at ]]; then
   done
   test -f "$checkpoint.ready"
   mv "$work/initial" "$work/trace.initial"
-  python3 "$here/pit-proof.py" fork "$topic" "$branch" "$work" --kbr "$root/target/debug/kbr"
+  "${proof[@]}" fork "$topic" "$branch" "$work" --kbr "$root/target/debug/kbr"
   touch "$checkpoint.stop"
   wait "$writer"
   writer=
   trace >"$work/trace.final"
-  python3 "$here/pit-proof.py" prove "$topic" "$branch" "$work"
+  "${proof[@]}" prove "$topic" "$branch" "$work"
   cp "$work/expected" "$checkpoint.expected"
   start "$branch" "$child_endpoint" original
-  "$here/run.sh" pit-audit "$parent_endpoint,$child_endpoint" "$topic" "$checkpoint"
+  "$here/run.sh" "$phase-audit" "$parent_endpoint,$child_endpoint" "$topic" "$checkpoint"
   exit
 fi
 "$here/run.sh" branch-seed "$parent_endpoint" "$topic" "$checkpoint"

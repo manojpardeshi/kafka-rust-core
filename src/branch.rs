@@ -1,5 +1,6 @@
-//! Metadata-only forks of a single root topic at a committed batch boundary.
+//! Metadata-only forks of selected root topics at committed batch boundaries.
 use postgres::Transaction;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -15,7 +16,7 @@ pub struct Fork {
 }
 
 pub fn create_branch(url: &str, name: &str, parent: &str, topic: &str) -> io::Result<Fork> {
-    fork(url, name, parent, topic, None)
+    single_topic(url, name, parent, topic, None)
 }
 
 /// Fork at the last complete root publication committed at or before this instant.
@@ -26,6 +27,23 @@ pub fn create_branch_at(
     topic: &str,
     at: SystemTime,
 ) -> io::Result<Fork> {
+    single_topic(url, name, parent, topic, Some(at))
+}
+
+fn single_topic(
+    url: &str,
+    name: &str,
+    parent: &str,
+    topic: &str,
+    at: Option<SystemTime>,
+) -> io::Result<Fork> {
+    let offsets = create_branch_topics(url, name, parent, &[topic], at)?;
+    Ok(Fork {
+        fork_offset: offsets[0].1,
+    })
+}
+
+fn floor_cutoff(at: SystemTime) -> io::Result<SystemTime> {
     // The postgres driver truncates toward its 2000 epoch. Floor explicitly so
     // even pre-2000 submicrosecond cutoffs cannot include a later checkpoint.
     let delta = at.duration_since(UNIX_EPOCH);
@@ -47,22 +65,18 @@ pub fn create_branch_at(
     } else {
         nanos
     };
-    fork(
-        url,
-        name,
-        parent,
-        topic,
-        Some(at - Duration::from_nanos(u64::from(remainder))),
-    )
+    Ok(at - Duration::from_nanos(u64::from(remainder)))
 }
 
-fn fork(
+/// Create one writable child cluster. Return each selected topic's exclusive
+/// fork offset in the caller's order, after the entire fork commits.
+pub fn create_branch_topics(
     url: &str,
     name: &str,
     parent: &str,
-    topic: &str,
+    topics: &[&str],
     at: Option<SystemTime>,
-) -> io::Result<Fork> {
+) -> io::Result<Vec<(String, i64)>> {
     if parent != ROOT {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -81,6 +95,13 @@ fn fork(
             "invalid or reserved branch name",
         ));
     }
+    if topics.is_empty() || topics.iter().collect::<HashSet<_>>().len() != topics.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "select at least one topic and specify each topic only once",
+        ));
+    }
+    let at = at.map(floor_cutoff).transpose()?;
     let mut client = connect(&config(url)?)?;
     let mut tx = client.transaction().map_err(database_error)?;
     let root_exists: bool = tx
@@ -98,7 +119,7 @@ fn fork(
     }
     let cluster = tx
         .query_opt(
-            "SELECT version, to_regclass('kafka_diskless.branches') IS NOT NULL,
+            "SELECT version, to_regclass('kafka_diskless.branch_topics') IS NOT NULL,
                  to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL
          FROM kafka_diskless.cluster WHERE singleton",
             &[],
@@ -118,31 +139,43 @@ fn fork(
         crate::catalog_db::recover_root_history(&mut client)?;
         tx = client.transaction().map_err(database_error)?;
     }
-    let root = tx
-        .query_opt(
-            "SELECT id, next_offset FROM kafka_diskless.topics WHERE name = $1 FOR UPDATE",
-            &[&topic],
+    // Lock every selected partition before reading its history. UUIDs are
+    // immutable and give overlapping forks a consistent lock order.
+    let rows = tx
+        .query(
+            "SELECT name, id, next_offset FROM kafka_diskless.topics
+             WHERE name = ANY($1) ORDER BY id FOR UPDATE",
+            &[&topics],
         )
-        .map_err(database_error)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown root topic"))?;
-    let topic_id: Uuid = root.get(0);
-    let head: i64 = root.get(1);
-    let fork_offset = match at {
-        Some(instant) => historical_offset(&mut tx, topic_id, head, instant)?,
-        None => head,
-    };
+        .map_err(database_error)?;
+    if rows.len() != topics.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown root topic",
+        ));
+    }
+    let roots: HashMap<String, (Uuid, i64)> = rows
+        .into_iter()
+        .map(|row| (row.get(0), (row.get(1), row.get(2))))
+        .collect();
+    if let Some(instant) = at {
+        check_cutoff(&mut tx, instant)?;
+    }
+    let mut offsets = Vec::with_capacity(topics.len());
+    for &topic in topics {
+        let (id, head) = roots[topic];
+        let offset = match at {
+            Some(instant) => historical_offset(&mut tx, id, head, instant)?,
+            None => head,
+        };
+        offsets.push((topic.to_owned(), offset));
+    }
+    let cluster_id = Uuid::new_v4();
     let created = tx
         .execute(
-            "INSERT INTO kafka_diskless.branches
-         (name, cluster_id, topic_id, parent_topic_id, fork_offset, next_offset)
-         VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (name) DO NOTHING",
-            &[
-                &name,
-                &Uuid::new_v4(),
-                &Uuid::new_v4(),
-                &topic_id,
-                &fork_offset,
-            ],
+            "INSERT INTO kafka_diskless.branches (name, cluster_id)
+             VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+            &[&name, &cluster_id],
         )
         .map_err(database_error)?;
     if created == 0 {
@@ -151,16 +184,20 @@ fn fork(
             "branch already exists",
         ));
     }
+    for (topic, offset) in &offsets {
+        tx.execute(
+            "INSERT INTO kafka_diskless.branch_topics
+             (cluster_id, topic_id, parent_topic_id, fork_offset, next_offset)
+             VALUES ($1, $2, $3, $4, $4)",
+            &[&cluster_id, &Uuid::new_v4(), &roots[topic].0, offset],
+        )
+        .map_err(database_error)?;
+    }
     tx.commit().map_err(database_error)?;
-    Ok(Fork { fork_offset })
+    Ok(offsets)
 }
 
-fn historical_offset(
-    tx: &mut Transaction<'_>,
-    id: Uuid,
-    head: i64,
-    at: SystemTime,
-) -> io::Result<i64> {
+fn check_cutoff(tx: &mut Transaction<'_>, at: SystemTime) -> io::Result<()> {
     let limits = tx.query_one(
         "SELECT current_setting('track_commit_timestamp') = 'on', $1::timestamptz > transaction_timestamp()",
         &[&at],
@@ -177,6 +214,15 @@ fn historical_offset(
             "requested instant is in the future",
         ));
     }
+    Ok(())
+}
+
+fn historical_offset(
+    tx: &mut Transaction<'_>,
+    id: Uuid,
+    head: i64,
+    at: SystemTime,
+) -> io::Result<i64> {
     tx.query_one(
         "SELECT kafka_diskless.seal_root_checkpoints($1, false)",
         &[&id],

@@ -1,16 +1,13 @@
 use std::{env, process::ExitCode, time::SystemTime};
 
 use chrono::DateTime;
-use kafka_rust_core::{
-    LICENSE_TEXT,
-    branch::{create_branch, create_branch_at},
-};
+use kafka_rust_core::{LICENSE_TEXT, branch::create_branch_topics};
 
 const HELP: &str = "\
-Usage: kbr branch create NAME --from PARENT --topic TOPIC [--at RFC3339]
+Usage: kbr branch create NAME --from PARENT --topic TOPIC [--topic TOPIC ...] [--at RFC3339]
        kbr --license
 
-Create a branch at the parent topic's current end offset, or at a timestamp with --at.
+Create a branch at each selected parent topic's current end offset, or at a timestamp with --at.
 The timestamp requires a timezone, such as 2026-11-27T18:00:00Z.
 Fractional seconds are rounded down to microsecond precision.
 Set KAFKA_POSTGRES_URL to the broker's PostgreSQL connection URL.";
@@ -18,7 +15,7 @@ Set KAFKA_POSTGRES_URL to the broker's PostgreSQL connection URL.";
 struct CreateArgs<'a> {
     name: &'a str,
     parent: &'a str,
-    topic: &'a str,
+    topics: Vec<&'a str>,
     at: Option<SystemTime>,
 }
 
@@ -41,30 +38,38 @@ fn parse_create_args<'a>(args: &[&'a str]) -> Result<CreateArgs<'a>, String> {
         .filter(|value| !matches!(*value, "" | "--from" | "--topic"))
         .ok_or_else(|| "missing branch name after 'branch create'".to_owned())?;
     let mut parent = None;
-    let mut topic = None;
+    let mut topics = Vec::new();
     let mut at = None;
 
     while let Some(flag) = args.next() {
         let destination = match flag {
-            "--from" => &mut parent,
-            "--topic" => &mut topic,
-            "--at" => &mut at,
+            "--from" => Some(&mut parent),
+            "--topic" => None,
+            "--at" => Some(&mut at),
             _ => return Err(format!("unexpected argument '{flag}'")),
         };
-        if destination.is_some() {
+        if destination.as_ref().is_some_and(|value| value.is_some()) {
             return Err(format!("'{flag}' may only be supplied once"));
         }
-        *destination = Some(
-            args.next()
-                .filter(|value| !matches!(*value, "" | "--from" | "--topic"))
-                .ok_or_else(|| format!("'{flag}' requires a value"))?,
-        );
+        let value = args
+            .next()
+            .filter(|value| !matches!(*value, "" | "--from" | "--topic"))
+            .ok_or_else(|| format!("'{flag}' requires a value"))?;
+        if let Some(destination) = destination {
+            *destination = Some(value);
+        } else {
+            topics.push(value);
+        }
     }
 
+    let parent = parent.ok_or_else(|| "missing required option '--from PARENT'".to_owned())?;
+    if topics.is_empty() {
+        return Err("missing required option '--topic TOPIC'".to_owned());
+    }
     Ok(CreateArgs {
         name,
-        parent: parent.ok_or_else(|| "missing required option '--from PARENT'".to_owned())?,
-        topic: topic.ok_or_else(|| "missing required option '--topic TOPIC'".to_owned())?,
+        parent,
+        topics,
         at: at.map(parse_timestamp).transpose()?,
     })
 }
@@ -112,16 +117,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = match args.at {
-        Some(at) => create_branch_at(&url, args.name, args.parent, args.topic, at),
-        None => create_branch(&url, args.name, args.parent, args.topic),
-    };
-    match result {
-        Ok(branch) => {
-            println!(
-                "Created branch '{}' from parent '{}' for topic '{}' at exclusive fork offset {}",
-                args.name, args.parent, args.topic, branch.fork_offset
-            );
+    match create_branch_topics(&url, args.name, args.parent, &args.topics, args.at) {
+        Ok(topics) => {
+            if let [(topic, offset)] = topics.as_slice() {
+                println!(
+                    "Created branch '{}' from parent '{}' for topic '{}' at exclusive fork offset {}",
+                    args.name, args.parent, topic, offset
+                );
+            } else {
+                println!(
+                    "Created branch '{}' from parent '{}'",
+                    args.name, args.parent
+                );
+                for (topic, offset) in topics {
+                    println!("  '{topic}' at exclusive fork offset {offset}");
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -141,8 +152,8 @@ mod tests {
         let latest =
             parse_create_args(&["incident", "--from", "prod", "--topic", "orders"]).unwrap();
         assert_eq!(
-            (latest.name, latest.parent, latest.topic, latest.at),
-            ("incident", "prod", "orders", None)
+            (latest.name, latest.parent, latest.topics, latest.at),
+            ("incident", "prod", vec!["orders"], None)
         );
 
         let historical = parse_create_args(&[
@@ -158,6 +169,28 @@ mod tests {
         assert_eq!(
             historical.at,
             Some(UNIX_EPOCH + Duration::from_secs(19_800) + Duration::from_micros(1))
+        );
+    }
+
+    #[test]
+    fn create_args_collect_multiple_topics_in_argument_order() {
+        let args = parse_create_args(&[
+            "incident", "--topic", "orders", "--from", "prod", "--topic", "payments",
+        ])
+        .unwrap();
+        assert_eq!(args.topics, ["orders", "payments"]);
+
+        assert_eq!(
+            parse_create_args(&["incident", "--from", "prod"])
+                .err()
+                .as_deref(),
+            Some("missing required option '--topic TOPIC'")
+        );
+        assert_eq!(
+            parse_create_args(&["incident", "--from", "prod", "--topic", "orders", "--topic"])
+                .err()
+                .as_deref(),
+            Some("'--topic' requires a value")
         );
     }
 
@@ -212,6 +245,9 @@ mod tests {
     #[test]
     fn create_args_keep_at_valid_as_an_identifier() {
         let args = parse_create_args(&["--at", "--from", "prod", "--topic", "--at"]).unwrap();
-        assert_eq!((args.name, args.topic, args.at), ("--at", "--at", None));
+        assert_eq!(
+            (args.name, args.topics, args.at),
+            ("--at", vec!["--at"], None)
+        );
     }
 }

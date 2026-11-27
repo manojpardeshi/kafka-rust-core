@@ -61,6 +61,10 @@ public final class KafkaInterop {
             PitInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
+        if (phase.startsWith("multi-")) {
+            MultiInterop.run(phase, bootstrap, topic, checkpoint);
+            return;
+        }
         List<TopicPartition> partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
         switch (phase) {
             case "write" -> write(bootstrap, topic, checkpoint, partitions);

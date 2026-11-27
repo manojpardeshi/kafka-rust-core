@@ -37,17 +37,21 @@ pub mod catalog_db {
     pub fn prepare_schema(tx: &mut Transaction<'_>) -> io::Result<()> {
         tx.batch_execute("SELECT pg_advisory_xact_lock(1801545313, 1)")
             .map_err(database_error)?;
-        let initialized: bool = tx
+        let installed = tx
             .query_one(
-                "SELECT to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL",
+                "SELECT to_regclass('kafka_diskless.root_checkpoints') IS NOT NULL,
+                        to_regclass('kafka_diskless.branch_topics') IS NOT NULL",
                 &[],
             )
-            .map_err(database_error)?
-            .get(0);
-        if !initialized {
+            .map_err(database_error)?;
+        if !installed.get::<_, bool>(0) {
             tx.batch_execute(include_str!("diskless/schema.sql"))
                 .map_err(database_error)?;
             tx.batch_execute(include_str!("diskless/history.sql"))
+                .map_err(database_error)?;
+        }
+        if !installed.get::<_, bool>(1) {
+            tx.batch_execute(include_str!("diskless/branch_topics.sql"))
                 .map_err(database_error)?;
         }
         Ok(())

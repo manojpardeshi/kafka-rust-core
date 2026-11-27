@@ -67,9 +67,12 @@ jobs:
           KAFKA_DISKLESS_TEST_DATABASE_URL: postgresql://kafka:kafka-test@127.0.0.1:25432/catalog_test?sslmode=disable
         run: |
           cargo test --locked --all-features diskless:: -- --include-ignored
+          cargo test --locked --test branch_topics -- --include-ignored
       - name: Verify both diskless crash windows with a stock idempotent producer
         run: tests/interop/diskless-crash.sh
       - name: Verify a writable fork, its Azurite trace and recovery of both endpoints
         run: tests/interop/writable-branch.sh
       - name: Verify a historical cut during active Kafka writes
         run: tests/interop/writable-branch.sh --at
+      - name: Verify a shared cutoff across active topics and an empty partition
+        run: tests/interop/writable-branch.sh --multi
