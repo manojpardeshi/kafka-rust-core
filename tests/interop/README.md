@@ -211,3 +211,36 @@ The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https
 **Fork measurement.** Seeding the 2,068,700-byte prefix generated 42 batch PUTs and 42 batch GETs. We captured the dedicated Azurite access log immediately before and after running `kbr` with only PostgreSQL configured. Both captures were byte-for-byte identical (15,101 bytes, SHA-256 `57c09b953174b44065fccdd8757c62e3f22cbb424b8c0566c07a8450a8f3e051`). The total batch-row count stayed at 42, with zero child rows. The subsequent child write created its first batch object.
 
 **Recovery.** Both broker processes received SIGKILL. Replacements started from fresh, empty, read-only working directories. A new client JVM read all 43 records on each endpoint, checked keys, values and ordered headers, and confirmed that both cluster IDs and both topic IDs survived. Each endpoint advertised only its own listener.
+
+## Point-in-time forks
+
+Use `kbr branch create REPLAY --from prod --topic TOPIC --at TIMESTAMP` for one retained, one-partition root topic. Supply an RFC 3339 timestamp with a timezone. PostgreSQL commit times have microsecond precision. The fork includes complete batches committed at or before the cutoff and lets the child write independently at the resulting exclusive end. Omitting `--at` forks the current head.
+
+Start PostgreSQL with `track_commit_timestamp=on` for historical forks. The test Compose file sets it. Existing installations can check the setting with `SHOW track_commit_timestamp`. Changing this PostgreSQL setting requires a server restart. When upgrading an existing topic, the broker establishes a baseline at the current head. Earlier publications have no recorded time in the branch catalog. Future cutoffs and cutoffs before available history return an error. [PostgreSQL commit timestamp functions](https://www.postgresql.org/docs/17/functions-info.html#FUNCTIONS-COMMIT-TIMESTAMP)
+
+A publication queues its topic ID, transaction ID and exclusive end in the same transaction that advances the Kafka head. After commit, the broker resolves the PostgreSQL commit timestamp and stores it in a durable index. Startup and subsequent operations can finish an interrupted lookup. If PostgreSQL has already discarded an unresolved timestamp, the usable history resumes at a later verified checkpoint. A detected clock regression makes historical forks for that topic fail closed.
+
+### Run the active-writer test
+
+With the Compose services, container and environment from [diskless crash recovery](#diskless-crash-recovery), run the following. The harness also uses `psql` and Python 3 on the broker host.
+
+```sh
+tests/interop/writable-branch.sh --at
+```
+
+The stock Java writer sends distinct keyed records with alternating event timestamps in 2023. An independent PostgreSQL session briefly locks the source head and reads its value and the database clock together. After more writes commit, the test queues a producer and the historical fork on the same topic lock and verifies both are waiting. When the lock is released, the CLI must return the earlier observed head. The test cross-checks every root batch against its PostgreSQL transaction's commit time and compares every key, value, header, timestamp and offset through Kafka.
+
+To measure copying while ingestion continues, the harness captures the Azurite access log from before the writer starts until after it stops. Each request must be one successful PUT to the exact object key published by a root batch. The multiset of requests must equal the multiset of root object keys, and the child must have zero batch rows before its first write.
+
+### Headless M2 Pro point-in-time result
+
+The native arm64 broker and CLI were built from [3a39230](https://github.com/manojpardeshi/kafka-rust-core/commit/3a392303aac1a22fcf914300323850cbcbc754f4). Kafka Java 4.4.0 on a separate Mac connected over Thunderbolt SSH forwards. The mini ran PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0.
+
+| November 27, 2026 (UTC) | What the client and database observed |
+| --- | --- |
+| 17:46:58.992533 | Offset 7 committed on the root. |
+| **17:46:59.041684** | The cutoff witness saw end offset **8**. |
+| 17:46:59.052893 | Offset 8 committed on the root. A second fork using this exact commit instant included it and returned end offset **9**. |
+| Fork and audit | The root reached end 11 before the CLI started and finished at 15. The child inherited exactly 0–7 and wrote its own value at 8. The root retained its original value at 8. |
+
+During ingestion and fork creation, the trace contained **15 root uploads, zero additional requests, and zero bytes copied by the fork**. The child held zero payload references of its own until its first write.
