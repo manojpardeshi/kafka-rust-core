@@ -8,7 +8,7 @@ rust-version = "1.99.1"
 
 [package]
 name = "kafka-rust-core"
-version = "0.2.0"
+version = "0.3.0-dev.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,15 @@ rust-version.workspace = true
 name = "kafka-broker"
 path = "src/main.rs"
 
+[features]
+diskless-crash-tests = []
+
 [dependencies]
+object_store = { version = "0.13", default-features = false, features = ["azure"] }
+tokio = { version = "1", features = ["rt", "time"] }
+postgres = { version = "0.19", features = ["with-uuid-1"] }
+sha2 = "0.10"
+url = "2"
 bytes = "1"
 crc32c = "0.6"
 fs2 = "0.4"

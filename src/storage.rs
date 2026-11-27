@@ -1,6 +1,6 @@
 //! One partition's append-only Kafka magic-2 record batches. The owner serializes writers.
 //! The batch index is derived from the segment files and can be rebuilt on every restart.
-mod batch;
+pub(crate) mod batch;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

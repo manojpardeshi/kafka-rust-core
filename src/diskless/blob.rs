@@ -1,0 +1,260 @@
+use bytes::Bytes;
+use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
+use object_store::path::Path;
+use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, RetryConfig};
+use std::env;
+use std::io;
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+use url::Url;
+
+const EMULATOR_ACCOUNT: &str = "devstoreaccount1";
+// This is Azurite's public development key.
+const EMULATOR_KEY: &str =
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+const EMULATOR_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
+const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(super) struct Blob {
+    store: MicrosoftAzure,
+    runtime: Runtime,
+    identity: String,
+}
+
+impl Blob {
+    pub(super) fn open() -> io::Result<Self> {
+        Self::open_with(|name| match env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(env::VarError::NotUnicode(_)) => Err(invalid(format!("{name} must be UTF-8"))),
+        })
+    }
+
+    fn open_with(read: impl Fn(&str) -> io::Result<Option<String>>) -> io::Result<Self> {
+        let required = |name| {
+            read(name)?
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| invalid(format!("{name} is required")))
+        };
+        let emulator = match read("KAFKA_AZURE_USE_EMULATOR")?.as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(invalid("KAFKA_AZURE_USE_EMULATOR must be true or false")),
+        };
+        let container = required("KAFKA_AZURE_CONTAINER")?;
+        if !(3..=63).contains(&container.len())
+            || !container
+                .split('-')
+                .all(|part| !part.is_empty() && lower_alphanumeric(part))
+        {
+            return Err(invalid(
+                "KAFKA_AZURE_CONTAINER must be a valid Azure container name",
+            ));
+        }
+
+        let (endpoint, account, key) = if emulator {
+            // The SDK's emulator mode reads a process-wide endpoint. Passing an explicit
+            // path-style URL and the development key keeps configuration local to this client.
+            (
+                read("KAFKA_AZURE_ENDPOINT")?.unwrap_or_else(|| EMULATOR_ENDPOINT.to_owned()),
+                EMULATOR_ACCOUNT.to_owned(),
+                EMULATOR_KEY.to_owned(),
+            )
+        } else {
+            (
+                required("KAFKA_AZURE_ENDPOINT")?,
+                required("KAFKA_AZURE_ACCOUNT")?,
+                required("KAFKA_AZURE_ACCESS_KEY")?,
+            )
+        };
+        if !(3..=24).contains(&account.len()) || !lower_alphanumeric(&account) {
+            return Err(invalid(
+                "KAFKA_AZURE_ACCOUNT must be a valid Azure storage account name",
+            ));
+        }
+        let endpoint = validate_endpoint(&endpoint, emulator)?;
+
+        let client_options = ClientOptions::new()
+            .with_allow_http(emulator)
+            .with_connect_timeout(Duration::from_secs(5))
+            .with_timeout(OPERATION_TIMEOUT);
+        let store = MicrosoftAzureBuilder::new()
+            .with_account(&account)
+            .with_container_name(&container)
+            .with_endpoint(endpoint.clone())
+            .with_access_key(key)
+            .with_client_options(client_options)
+            .with_retry(RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            })
+            .build()
+            .map_err(|_| invalid("invalid Azure Blob client configuration"))?;
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        Ok(Self {
+            store,
+            runtime,
+            identity: format!("azure:{account}:{endpoint}/{container}"),
+        })
+    }
+
+    pub(super) fn identity(&self) -> String {
+        self.identity.clone()
+    }
+
+    pub(super) fn put_new(&self, key: &str, data: &[u8]) -> io::Result<()> {
+        let path = blob_path(key)?;
+        self.runtime.block_on(async {
+            let put = self.store.put_opts(
+                &path,
+                Bytes::copy_from_slice(data).into(),
+                PutOptions::from(PutMode::Create),
+            );
+            tokio::time::timeout(OPERATION_TIMEOUT, put)
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Azure Blob upload timed out")
+                })?
+                .map_err(|error| match error {
+                    object_store::Error::Precondition { .. } => io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Azure Blob object already exists",
+                    ),
+                    error => map_error(error, "Azure Blob upload failed"),
+                })?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn get(&self, key: &str) -> io::Result<Vec<u8>> {
+        let path = blob_path(key)?;
+        self.runtime.block_on(async {
+            let read = async { self.store.get(&path).await?.bytes().await };
+            let data = tokio::time::timeout(OPERATION_TIMEOUT, read)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Azure Blob read timed out"))?
+                .map_err(|error| map_error(error, "Azure Blob read failed"))?;
+            Ok(data.to_vec())
+        })
+    }
+}
+
+fn lower_alphanumeric(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+fn validate_endpoint(value: &str, emulator: bool) -> io::Result<String> {
+    let invalid_endpoint = || {
+        invalid(if emulator {
+            "KAFKA_AZURE_ENDPOINT must be an HTTP(S) URL ending in /devstoreaccount1"
+        } else {
+            "KAFKA_AZURE_ENDPOINT must be an HTTPS Azure Blob service URL"
+        })
+    };
+    let endpoint = Url::parse(value).map_err(|_| invalid_endpoint())?;
+    let scheme_allowed = endpoint.scheme() == "https" || (emulator && endpoint.scheme() == "http");
+    let expected_path = if emulator { "/devstoreaccount1" } else { "" };
+    if !scheme_allowed
+        || endpoint.host().is_none()
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+        || endpoint.path().trim_end_matches('/') != expected_path
+        || value.chars().any(char::is_control)
+    {
+        return Err(invalid_endpoint());
+    }
+    Ok(endpoint.as_str().trim_end_matches('/').to_owned())
+}
+
+fn blob_path(key: &str) -> io::Result<Path> {
+    let path = Path::parse(key).map_err(|_| invalid("invalid Azure Blob object key"))?;
+    if key.is_empty() || path.as_ref() != key {
+        return Err(invalid("invalid Azure Blob object key"));
+    }
+    Ok(path)
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+fn map_error(error: object_store::Error, message: &'static str) -> io::Error {
+    // Provider diagnostics can include request and response details. Keep them out of broker logs.
+    match error {
+        object_store::Error::AlreadyExists { .. } => io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Azure Blob object already exists",
+        ),
+        object_store::Error::NotFound { .. } => io::Error::new(
+            io::ErrorKind::NotFound,
+            "Azure Blob object or container was not found",
+        ),
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Azure Blob authentication or authorization failed",
+        ),
+        _ => io::Error::other(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emulator_identity_includes_custom_endpoint_and_container() -> io::Result<()> {
+        let blob = Blob::open_with(|name| {
+            Ok(match name {
+                "KAFKA_AZURE_USE_EMULATOR" => Some("true"),
+                "KAFKA_AZURE_ENDPOINT" => Some("http://LOCALHOST:29641/devstoreaccount1/"),
+                "KAFKA_AZURE_CONTAINER" => Some("kafka-blobs"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })?;
+        assert_eq!(
+            blob.identity(),
+            "azure:devstoreaccount1:http://localhost:29641/devstoreaccount1/kafka-blobs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_rejects_plain_http_and_endpoint_credentials() {
+        for endpoint in [
+            "http://account.blob.core.windows.net",
+            "https://account.blob.core.windows.net/?sig=secret-value",
+            "https://user:secret-value@account.blob.core.windows.net",
+        ] {
+            let error = validate_endpoint(endpoint, false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(!error.to_string().contains("secret-value"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a precreated Azure Blob container configured via KAFKA_AZURE_*"]
+    fn provider_preserves_existing_blob_on_conflict() -> io::Result<()> {
+        let blob = Blob::open()?;
+        let key = format!("provider-test/{}", uuid::Uuid::new_v4());
+        assert_eq!(blob.get(&key).unwrap_err().kind(), io::ErrorKind::NotFound);
+        blob.put_new(&key, b"first")?;
+        assert_eq!(
+            blob.put_new(&key, b"second").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists,
+        );
+        assert_eq!(blob.get(&key)?, b"first");
+        let path = blob_path(&key)?;
+        blob.runtime.block_on(async {
+            blob.store
+                .delete(&path)
+                .await
+                .map_err(|error| map_error(error, "Azure Blob test cleanup failed"))
+        })
+    }
+}

@@ -2,12 +2,12 @@ use std::io;
 
 use super::invalid;
 
-pub(super) const PREFIX: usize = 12;
+pub(crate) const PREFIX: usize = 12;
 const HEADER: usize = 61;
 // A damaged length field must not cause an unbounded allocation during startup.
 const MAX_BATCH_BYTES: usize = 128 * 1024 * 1024;
 
-pub(super) fn length(prefix: &[u8]) -> io::Result<usize> {
+pub(crate) fn length(prefix: &[u8]) -> io::Result<usize> {
     let field = prefix
         .get(8..PREFIX)
         .ok_or_else(|| invalid("short batch prefix"))?;
@@ -19,12 +19,12 @@ pub(super) fn length(prefix: &[u8]) -> io::Result<usize> {
     Ok(size)
 }
 
-pub(super) struct Summary {
+pub(crate) struct Summary {
     pub count: i32,
     pub max_timestamp: i64,
 }
 
-pub(super) fn validate(batch: &[u8], mut on_record: impl FnMut(i32, i64)) -> io::Result<Summary> {
+pub(crate) fn validate(batch: &[u8], mut on_record: impl FnMut(i32, i64)) -> io::Result<Summary> {
     if length(batch)? != batch.len() || batch[16] != 2 {
         return Err(invalid("invalid magic-2 record batch"));
     }

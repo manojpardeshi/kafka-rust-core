@@ -48,6 +48,10 @@ public final class KafkaInterop {
             ClusterInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
             return;
         }
+        if (phase.startsWith("crash-")) {
+            CrashInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
+            return;
+        }
         List<TopicPartition> partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
         switch (phase) {
             case "write" -> write(bootstrap, topic, checkpoint, partitions);
@@ -159,13 +163,20 @@ public final class KafkaInterop {
 
     static long append(KafkaProducer<String, byte[]> producer, TopicPartition partition, long offset)
             throws Exception {
-        ProducerRecord<String, byte[]> record = new ProducerRecord<>(partition.topic(), partition.partition(),
+        RecordMetadata metadata = producer.send(record(partition, offset)).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        checkAcknowledgment(metadata, partition, offset);
+        return metadata.offset() + 1;
+    }
+
+    static ProducerRecord<String, byte[]> record(TopicPartition partition, long offset) {
+        return new ProducerRecord<>(partition.topic(), partition.partition(),
                 key(partition, offset), value(partition, offset), headers(partition, offset));
-        RecordMetadata metadata = producer.send(record).get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    static void checkAcknowledgment(RecordMetadata metadata, TopicPartition partition, long offset) {
         require(metadata.topic().equals(partition.topic()) && metadata.partition() == partition.partition()
                         && metadata.offset() == offset,
                 "Expected append to " + partition + " at " + offset + ", got " + metadata);
-        return metadata.offset() + 1;
     }
 
     static void checkOffsets(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,

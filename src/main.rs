@@ -1,5 +1,6 @@
 mod broker;
 mod cluster;
+mod diskless;
 mod protocol;
 mod raft;
 mod replica;
@@ -23,6 +24,7 @@ struct Settings {
     listen: String,
     advertised: Option<String>,
     cluster_config: Option<PathBuf>,
+    diskless: bool,
     data_dir: PathBuf,
     segment_bytes: u64,
 }
@@ -32,37 +34,49 @@ impl Settings {
         let mut listen = "127.0.0.1:9092".to_owned();
         let mut advertised = None;
         let mut cluster_config = None;
-        let mut data_dir = PathBuf::from("data");
-        let mut segment_bytes = 128 * 1024 * 1024;
+        let mut diskless = false;
+        let mut data_dir = None;
+        let mut segment_bytes = None;
         let mut args = env::args().skip(1);
         while let Some(option) = args.next() {
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--advertise HOST:PORT | --cluster-config FILE] [--data-dir PATH] [--segment-bytes N]"
+                    "kafka-broker [--listen HOST:PORT] [--diskless | --cluster-config FILE] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]"
                 );
                 return Ok(None);
+            }
+            if option == "--diskless" {
+                diskless = true;
+                continue;
             }
             let value = args.next().ok_or_else(|| invalid("missing option value"))?;
             match option.as_str() {
                 "--listen" => listen = value,
                 "--advertise" => advertised = Some(value),
                 "--cluster-config" => cluster_config = Some(value.into()),
-                "--data-dir" => data_dir = value.into(),
+                "--data-dir" => data_dir = Some(value.into()),
                 "--segment-bytes" => {
-                    segment_bytes = value.parse().map_err(|_| invalid("invalid segment size"))?;
-                    if segment_bytes == 0 {
+                    segment_bytes =
+                        Some(value.parse().map_err(|_| invalid("invalid segment size"))?);
+                    if segment_bytes == Some(0) {
                         return Err(invalid("segment size must be positive"));
                     }
                 }
                 _ => return Err(invalid(&format!("unknown option {option}"))),
             }
         }
+        if diskless && (cluster_config.is_some() || data_dir.is_some() || segment_bytes.is_some()) {
+            return Err(invalid(
+                "--diskless uses PostgreSQL and Blob storage; omit cluster and local storage options",
+            ));
+        }
         Ok(Some(Self {
+            diskless,
             advertised,
             cluster_config,
             listen,
-            data_dir,
-            segment_bytes,
+            data_dir: data_dir.unwrap_or_else(|| PathBuf::from("data")),
+            segment_bytes: segment_bytes.unwrap_or(128 * 1024 * 1024),
         }))
     }
 }
@@ -92,7 +106,11 @@ fn main() -> io::Result<()> {
         (
             1,
             advertised,
-            Broker::open(&settings.data_dir, settings.segment_bytes, host, port)?,
+            if settings.diskless {
+                Broker::open_diskless(host, port)?
+            } else {
+                Broker::open(&settings.data_dir, settings.segment_bytes, host, port)?
+            },
         )
     };
     let broker = Arc::new(broker);

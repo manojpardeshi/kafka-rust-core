@@ -1,6 +1,68 @@
 # Kafka wire interoperability
 
-The harness uses the stock `org.apache.kafka:kafka-clients:4.4.0` Java client and requires JDK 21 and Maven. It creates a fresh topic through `Admin.createTopics` with two partitions and a replication factor of one. The producer uses `acks=all`, `compression.type=none`, and `enable.idempotence=false`. The consumer explicitly assigns both partitions and seeks to known offsets without a consumer group or offset commits.
+The harness uses the stock `org.apache.kafka:kafka-clients:4.4.0` Java client and requires JDK 21 and Maven. The standalone rollover test creates a fresh topic through `Admin.createTopics` with two partitions and a replication factor of one. Its producer uses `acks=all`, `compression.type=none`, and `enable.idempotence=false`. The consumer explicitly assigns both partitions and seeks to known offsets without a consumer group or offset commits.
+
+## Diskless crash recovery
+
+Use a disposable database and Blob container. The backing services run independently of every broker process. This example uses Docker Compose and the Azure CLI. The key in the provisioning command is Azurite's public emulator key.
+
+```sh
+docker compose -f tests/interop/diskless.compose.yml up --wait -d
+export KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_slice?sslmode=disable'
+export KAFKA_AZURE_USE_EMULATOR=true
+export KAFKA_AZURE_ENDPOINT=http://127.0.0.1:21000/devstoreaccount1
+export KAFKA_AZURE_CONTAINER=kafka-slice
+az storage container create --name "$KAFKA_AZURE_CONTAINER" --blob-endpoint "$KAFKA_AZURE_ENDPOINT" \
+  --account-name devstoreaccount1 --account-key 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
+tests/interop/diskless-crash.sh
+```
+
+The script builds the broker with `diskless-crash-tests` or uses the executable at `KAFKA_DISKLESS_BROKER`. It starts each broker process from a fresh, unwritable working directory and checks that the directory stays empty. Set `KAFKA_DISKLESS_BASE_PORT` to choose the first of the two loopback ports or `KAFKA_DISKLESS_KEEP_WORK=1` to retain the logs and client checkpoints.
+
+Each scenario creates a one-partition topic and starts one stock producer with `enable.idempotence=true` and `acks=all`. It acknowledges a seed at offset 0, then sends the test record once. The broker pauses on that batch immediately after upload or immediately after PostgreSQL commit. The script sends `SIGKILL` to the paused broker and requires exit 137. A temporary replacement advertises a separate probe listener while the producer's original endpoint is down. A fresh stock consumer checks the recovered topic ID, offsets, keys, values, and ordered headers.
+
+| Crash window | Consumer end before retry | Offsets before retry |
+| --- | ---: | --- |
+| After upload, before commit | 1 | 0 |
+| After commit, before acknowledgment | 2 | 0, 1 |
+
+After the probe stops, a replacement returns at the original endpoint. The original producer JVM receives the retry acknowledgment at offset 1 in both cases. The script compares its Kafka producer ID, epoch, and sequence in the paused and replacement broker logs. A fresh consumer checks for exactly offsets 0 and 1. The same producer appends at offset 2 and a final consumer verifies end offset 3 and all three records.
+
+### Run the client phases against externally managed brokers
+
+Enable `KAFKA_TEST_PAUSE_AT=after-upload` or `KAFKA_TEST_PAUSE_AT=after-commit` on the original broker built with `diskless-crash-tests`. Give every replacement the same PostgreSQL and Blob settings. For each run, choose a new topic and checkpoint path.
+
+```sh
+scratch=$(mktemp -d)
+export KAFKA_INTEROP_BUILD_DIR="$scratch/maven"
+checkpoint="$scratch/checkpoint.properties"
+topic="diskless-${scratch##*.}"
+primary=127.0.0.1:19091
+probe=127.0.0.1:19092
+
+tests/interop/run.sh crash-producer "$primary" "$topic" "$checkpoint" >"$scratch/producer.log" 2>&1 &
+producer_job=$!
+# Wait for CRASH_SEED_ACKED in producer.log.
+touch "$checkpoint.send"
+# Wait for DISKLESS_PAUSED in the broker log, then SIGKILL the broker.
+# Start a replacement without the test pause at the separate probe endpoint.
+tests/interop/run.sh crash-probe-upload "$probe" "$topic" "$checkpoint"
+# Use crash-probe-commit above for KAFKA_TEST_PAUSE_AT=after-commit.
+# Stop the probe and start a replacement at the primary endpoint.
+wait "$producer_job"
+cat "$scratch/producer.log"
+```
+
+### Headless M2 Pro acceptance, 2026-11-27
+
+A native arm64 broker used PostgreSQL 17.12 with fsync enabled and Azurite Blob 3.35.0 on the M2 Pro. A stock Java 4.4.0 client ran on a separate Mac through SSH over Thunderbolt. The original broker, isolated probe and replacement each used a different empty working directory with write permission removed. Both external services stayed online.
+
+| Boundary at SIGKILL | Before the original producer could retry | Retry and subsequent append |
+| --- | --- | --- |
+| Blob upload completed, PostgreSQL publication pending | Blob properties confirmed the object existed. SQL and a fresh consumer saw only offset 0, with end offset 1. | The original producer's sequence 1 committed at offset 1. Sequence 2 committed at offset 2. |
+| PostgreSQL committed, Produce acknowledgment pending | SQL and a fresh consumer saw offsets 0 and 1, with end offset 2. | The original producer's sequence 1 returned offset 1 again. Sequence 2 committed at offset 2. |
+
+Each final manifest contained exactly three rows at offsets 0, 1 and 2 with sequences 0, 1 and 2 from the same producer ID and epoch. Consumers verified the record keys, values and headers, and the topic ID survived replacement. These results apply to broker process loss with the backing services available.
 
 ## Test a running broker
 

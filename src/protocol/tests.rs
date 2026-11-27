@@ -42,7 +42,7 @@ fn negotiates_versions_and_falls_back_for_newer_clients() {
         .with_client_software_version(StrBytes::from_static_str("1"));
     let response: ApiVersionsResponse = exchange(ApiKey::ApiVersions, 4, &request, &broker);
     assert_eq!(response.error_code, 0);
-    assert_eq!(response.api_keys, api_versions(false).api_keys);
+    assert_eq!(response.api_keys, api_versions(false, false).api_keys);
 
     let mut newer = BytesMut::new();
     newer.put_i16(ApiKey::ApiVersions as i16);
@@ -103,7 +103,7 @@ fn explicit_topic_creation_and_offset_errors() {
         &broker,
     );
     assert_eq!(dry_run.topics[0].error_code, 0);
-    assert!(broker.topics().is_empty());
+    assert!(broker.topics().unwrap().is_empty());
 
     let created: CreateTopicsResponse = exchange(ApiKey::CreateTopics, 7, &create, &broker);
     assert_eq!(created.topics[0].error_code, 0);

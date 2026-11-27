@@ -1,6 +1,32 @@
 # kafka-rust-core
 
-An independent Kafka-compatible broker written in Rust. It runs as a standalone broker or a three-voter replicated cluster and speaks the Kafka wire protocol to stock clients.
+An independent Kafka-compatible broker written in Rust. The project is moving to **diskless brokers** that store records in object storage and coordinate offsets through PostgreSQL. The product goal is a single broker binary with transactions, durable queues and compaction across Azure Blob, S3 and GCS.
+
+| Capability | Status |
+| --- | --- |
+| Kafka Java 4.4.0 produce, fetch, topic creation and offset lookup | Shipped in v0.2.0 with local partition storage |
+| Three-voter Rust cluster, leader failover and recovery | Verified on the M2 Pro in v0.2.0 |
+| Diskless one-partition topics, PostgreSQL manifests and idempotent writes | Development slice tested against Azurite |
+| Diskless consumer groups and real Azure Blob qualification | Planned for v0.3.0 |
+| Interchangeable brokers, transactions, share groups and compaction | Planned after the first diskless release |
+
+The [diskless roadmap](ROADMAP.md) defines the releases and correctness tests. The standalone and cluster examples run the v0.2.0 disk-backed modes.
+
+## Run the diskless development slice
+
+Start PostgreSQL and an Azure Blob-compatible test endpoint. Provision a database and a Blob container first. For local PostgreSQL and Azurite, see the [repeatable setup and crash tests](tests/interop/README.md#diskless-crash-recovery).
+
+```sh
+export KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_slice?sslmode=disable'
+export KAFKA_AZURE_USE_EMULATOR=true
+export KAFKA_AZURE_ENDPOINT='http://127.0.0.1:21000/devstoreaccount1'
+export KAFKA_AZURE_CONTAINER=kafka-slice
+cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
+```
+
+Create topics with one partition and replication factor one. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
+
+The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Consumer groups, transactions and production Azure qualification are later release gates.
 
 ## Run the broker
 
@@ -50,7 +76,7 @@ The three static voters use one Rust Raft group for topic metadata and record ba
 
 With `min_insync_replicas=2`, two durable voters can acknowledge an `acks=all` write. A single survivor loses write availability. Configuring three requires all three in-sync voters for that acknowledgment. All writes, including `acks=1`, use majority replication. A client that loses an acknowledgment should treat the outcome as uncertain.
 
-Use stable member identities and disks. This release keeps the full Raft history in memory and on disk, and rebuilds the derived partition segments from committed history at startup. It targets small clusters and bounded datasets. Membership changes, journal snapshots and independently balanced partition leaders are future work.
+Use stable member identities and disks. This release keeps the full Raft history in memory and on disk, and rebuilds the derived partition segments from committed history at startup. It targets small clusters and bounded datasets. The diskless roadmap moves coordination to PostgreSQL and payloads to object storage.
 
 ## Client configuration
 
@@ -82,12 +108,6 @@ Run `tests/interop/cluster.sh` for the three-process leader failover, quorum los
 
 Use a fresh topic and checkpoint for each run. Record `git rev-parse HEAD` on both machines to identify the exact build and harness.
 
-## Roadmap
+## License
 
-| Milestone | Acceptance target |
-| --- | --- |
-| Consumer groups | Classic and modern consumers rebalance, commit offsets, and resume after a group restart. |
-| Idempotence and transactions | Retries are deduplicated, stale producers are fenced, and committed reads skip aborted data. |
-| Operations | Retention, compaction, compression, authentication, authorization, quotas, and administrative operations pass a published compatibility matrix. |
-
-The project targets client interoperability with a Rust-managed cluster. It uses its own metadata and data-directory layout. Original project code is available under the [MIT license](LICENSE).
+The published v0.1.0 and v0.2.0 releases use the [MIT license](LICENSE). The [roadmap](ROADMAP.md) records the proposed license for the diskless release line.

@@ -24,6 +24,7 @@ use kafka_protocol::messages::{
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
 use crate::{Broker, Topic};
+use kafka_protocol::messages::{InitProducerIdRequest, InitProducerIdResponse};
 
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
@@ -75,13 +76,20 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
     Ok(Some(frame.into()))
 }
 
+const INIT_PRODUCER: (ApiKey, i16, i16) = (ApiKey::InitProducerId, 2, 2);
+
+fn apis(diskless: bool) -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
+    SUPPORTED_APIS
+        .iter()
+        .chain(diskless.then_some(&INIT_PRODUCER))
+}
+
 fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut>> {
     let mut prefix = &frame[..8];
     let key_id = prefix.get_i16();
     let version = prefix.get_i16();
     let correlation_id = prefix.get_i32();
-    let &(api, min, max) = SUPPORTED_APIS
-        .iter()
+    let &(api, min, max) = apis(broker.diskless())
         .find(|(api, _, _)| *api as i16 == key_id)
         .ok_or_else(|| invalid_data(format!("unsupported Kafka API key {key_id}")))?;
 
@@ -89,7 +97,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
         // New clients can start with an ApiVersions version we cannot decode.
         // Kafka specifies a version-zero response with the supported range.
         if api == ApiKey::ApiVersions {
-            let response = api_versions(true);
+            let response = api_versions(true, broker.diskless());
             return encode_response(api, 0, correlation_id, &response).map(Some);
         }
         return Err(invalid_data(format!(
@@ -101,14 +109,37 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
     let response = match api {
         ApiKey::ApiVersions => {
             let _: ApiVersionsRequest = decode_body(&mut frame, version)?;
-            encode_response(api, version, correlation_id, &api_versions(false))
+            encode_response(
+                api,
+                version,
+                correlation_id,
+                &api_versions(false, broker.diskless()),
+            )
         }
         ApiKey::Metadata => encode_response(
             api,
             version,
             correlation_id,
-            &metadata(decode_body(&mut frame, version)?, broker),
+            &metadata(decode_body(&mut frame, version)?, broker)?,
         ),
+        ApiKey::InitProducerId => {
+            let request: InitProducerIdRequest = decode_body(&mut frame, version)?;
+            let result = if request.transactional_id.is_some() {
+                Err(ResponseError::InvalidTxnState.code())
+            } else {
+                broker.init_producer()
+            };
+            let response = match result {
+                Ok((pid, epoch)) => InitProducerIdResponse::default()
+                    .with_producer_id(pid.into())
+                    .with_producer_epoch(epoch),
+                Err(code) => InitProducerIdResponse::default()
+                    .with_error_code(code)
+                    .with_producer_id((-1).into())
+                    .with_producer_epoch(-1),
+            };
+            encode_response(api, version, correlation_id, &response)
+        }
         ApiKey::CreateTopics => encode_response(
             api,
             version,
@@ -185,9 +216,8 @@ fn invalid_data(error: impl Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-fn api_versions(unsupported_version: bool) -> ApiVersionsResponse {
-    let api_keys = SUPPORTED_APIS
-        .iter()
+fn api_versions(unsupported_version: bool, diskless: bool) -> ApiVersionsResponse {
+    let api_keys = apis(diskless)
         .filter(|(api, _, _)| !unsupported_version || *api == ApiKey::ApiVersions)
         .map(|&(api, min, max)| {
             ApiVersion::default()
@@ -205,8 +235,10 @@ fn api_versions(unsupported_version: bool) -> ApiVersionsResponse {
         .with_api_keys(api_keys)
 }
 
-fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
-    let existing = broker.topics();
+fn metadata(request: MetadataRequest, broker: &Broker) -> io::Result<MetadataResponse> {
+    let existing = broker
+        .topics()
+        .map_err(|code| io::Error::other(format!("metadata unavailable ({code})")))?;
     let leadership = broker.leadership();
     let metadata_for = |t: &Topic| topic_metadata(t, broker, &leadership);
     let topics = match request.topics {
@@ -237,7 +269,7 @@ fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
             .collect(),
     };
 
-    MetadataResponse::default()
+    Ok(MetadataResponse::default()
         .with_brokers(
             broker
                 .nodes
@@ -252,7 +284,7 @@ fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
         )
         .with_cluster_id(Some(StrBytes::from_string(broker.cluster_id.clone())))
         .with_controller_id(leadership.leader.into())
-        .with_topics(topics)
+        .with_topics(topics))
 }
 
 fn topic_metadata(

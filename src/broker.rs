@@ -264,6 +264,7 @@ fn lock_directory(dir: &Path) -> io::Result<File> {
 }
 
 enum Mode {
+    Diskless(Box<crate::diskless::Diskless>),
     Single(Single),
     Cluster {
         raft: Arc<Raft>,
@@ -294,6 +295,27 @@ impl Broker {
             min_insync_replicas: 1,
             mode: Mode::Single(single),
         })
+    }
+
+    pub fn open_diskless(host: String, port: i32) -> io::Result<Self> {
+        let store = crate::diskless::Diskless::open()?;
+        Ok(Self {
+            cluster_id: store.cluster_id().to_owned(),
+            nodes: vec![Node { id: 1, host, port }],
+            min_insync_replicas: 1,
+            mode: Mode::Diskless(Box::new(store)),
+        })
+    }
+
+    pub fn diskless(&self) -> bool {
+        matches!(self.mode, Mode::Diskless(_))
+    }
+
+    pub fn init_producer(&self) -> Result<(i64, i16), i16> {
+        match &self.mode {
+            Mode::Diskless(s) => s.init_producer(),
+            _ => Err(35),
+        }
     }
 
     pub fn open_cluster(dir: &Path, segment_bytes: u64, config: ClusterConfig) -> io::Result<Self> {
@@ -327,7 +349,7 @@ impl Broker {
 
     pub fn leadership(&self) -> Leadership {
         match &self.mode {
-            Mode::Single(_) => Leadership {
+            Mode::Single(_) | Mode::Diskless(_) => Leadership {
                 leader: 1,
                 epoch: 0,
                 isr: vec![1],
@@ -343,16 +365,18 @@ impl Broker {
         }
     }
 
-    pub fn topics(&self) -> Vec<Topic> {
+    pub fn topics(&self) -> Result<Vec<Topic>, i16> {
         match &self.mode {
-            Mode::Single(s) => s.topics(),
-            Mode::Cluster { replica, .. } => replica.topics(),
+            Mode::Single(s) => Ok(s.topics()),
+            Mode::Diskless(s) => s.topics(),
+            Mode::Cluster { replica, .. } => Ok(replica.topics()),
         }
     }
 
     pub fn create(&self, name: &str, partitions: i32, validate_only: bool) -> Result<Topic, i16> {
         match &self.mode {
             Mode::Single(s) => s.create(name, partitions, validate_only),
+            Mode::Diskless(s) => s.create(name, partitions, validate_only),
             Mode::Cluster { replica, .. } => replica.create(name, partitions, validate_only),
         }
     }
@@ -360,6 +384,7 @@ impl Broker {
     pub fn append(&self, name: &str, p: i32, data: &[u8], acks: i16) -> Result<i64, i16> {
         match &self.mode {
             Mode::Single(s) => s.append(name, p, data),
+            Mode::Diskless(s) => s.append(name, p, data),
             Mode::Cluster { replica, .. } => replica.append(name, p, data, acks),
         }
     }
@@ -373,6 +398,7 @@ impl Broker {
     ) -> Result<(i64, Vec<u8>), i16> {
         match &self.mode {
             Mode::Single(s) => s.fetch(name, p, offset, max_bytes),
+            Mode::Diskless(s) => s.fetch(name, p, offset, max_bytes),
             Mode::Cluster { replica, .. } => replica.fetch(name, p, offset, max_bytes),
         }
     }
@@ -380,6 +406,7 @@ impl Broker {
     pub fn end_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
         match &self.mode {
             Mode::Single(s) => s.end_offset(name, p),
+            Mode::Diskless(s) => s.end_offset(name, p),
             Mode::Cluster { replica, .. } => replica.end_offset(name, p),
         }
     }
@@ -387,6 +414,7 @@ impl Broker {
     pub fn offset_at(&self, name: &str, p: i32, timestamp: i64) -> Result<(i64, i64), i16> {
         match &self.mode {
             Mode::Single(s) => s.offset_at(name, p, timestamp),
+            Mode::Diskless(s) => s.offset_at(name, p, timestamp),
             Mode::Cluster { replica, .. } => replica.offset_at(name, p, timestamp),
         }
     }
@@ -409,14 +437,14 @@ mod tests {
         assert!(open().is_err());
         assert_eq!(broker.create("../escape", 1, false).unwrap_err(), 17);
         broker.create("probe", 1, true).unwrap();
-        assert!(broker.topics().is_empty());
+        assert!(broker.topics().unwrap().is_empty());
         let topic = broker.create("events", 2, false).unwrap();
         assert_eq!(broker.create("events", 2, false).unwrap_err(), 36);
         let cluster = broker.cluster_id.clone();
         drop(broker);
         let broker = open().unwrap();
         assert_eq!(broker.cluster_id, cluster);
-        assert_eq!(broker.topics()[0].id, topic.id);
+        assert_eq!(broker.topics().unwrap()[0].id, topic.id);
         assert_eq!(broker.end_offset("events", 1), Ok(0));
         assert_eq!(broker.end_offset("events", 2), Err(UNKNOWN_PARTITION));
     }
