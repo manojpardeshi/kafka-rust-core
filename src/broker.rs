@@ -1,3 +1,6 @@
+use crate::cluster::{ClusterConfig, Node};
+use crate::raft::Raft;
+use crate::replica::Replica;
 use crate::storage::Log;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -9,7 +12,7 @@ use uuid::Uuid;
 
 const UNKNOWN_PARTITION: i16 = 3;
 const STORAGE_ERROR: i16 = 56;
-const MAX_PARTITIONS: i32 = 4096;
+pub(crate) const MAX_PARTITIONS: i32 = 4096;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Topic {
@@ -30,17 +33,15 @@ struct TopicState {
     partitions: Vec<Arc<Mutex<Log>>>,
 }
 
-pub struct Broker {
-    pub advertised_host: String,
-    pub advertised_port: i32,
-    pub cluster_id: String,
+struct Single {
+    cluster_id: String,
     dir: PathBuf,
     segment_bytes: u64,
     catalog: RwLock<BTreeMap<String, TopicState>>,
     _lock: File,
 }
 
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     (1..=249).contains(&name.len())
         && name != "."
         && name != ".."
@@ -102,21 +103,10 @@ fn load_partitions(
     })
 }
 
-impl Broker {
-    pub fn open(
-        dir: &Path,
-        segment_bytes: u64,
-        advertised_host: String,
-        advertised_port: i32,
-    ) -> io::Result<Self> {
+impl Single {
+    fn open(dir: &Path, segment_bytes: u64) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("broker.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let lock = lock_directory(dir)?;
         let manifest: Manifest = match File::open(dir.join("metadata.json")) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -156,8 +146,6 @@ impl Broker {
             );
         }
         Ok(Self {
-            advertised_host,
-            advertised_port,
             cluster_id: manifest.cluster_id,
             dir: dir.to_owned(),
             segment_bytes,
@@ -261,6 +249,146 @@ impl Broker {
             .map_err(|_| STORAGE_ERROR)?
             .offset_at(timestamp)
             .map_err(store_error)
+    }
+}
+
+fn lock_directory(dir: &Path) -> io::Result<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("broker.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+enum Mode {
+    Single(Single),
+    Cluster {
+        raft: Arc<Raft>,
+        replica: Arc<Replica>,
+        _lock: File,
+    },
+}
+
+pub struct Broker {
+    pub cluster_id: String,
+    pub nodes: Vec<Node>,
+    pub min_insync_replicas: usize,
+    mode: Mode,
+}
+
+pub struct Leadership {
+    pub leader: i32,
+    pub epoch: i32,
+    pub isr: Vec<i32>,
+}
+
+impl Broker {
+    pub fn open(dir: &Path, segment_bytes: u64, host: String, port: i32) -> io::Result<Self> {
+        let single = Single::open(dir, segment_bytes)?;
+        Ok(Self {
+            cluster_id: single.cluster_id.clone(),
+            nodes: vec![Node { id: 1, host, port }],
+            min_insync_replicas: 1,
+            mode: Mode::Single(single),
+        })
+    }
+
+    pub fn open_cluster(dir: &Path, segment_bytes: u64, config: ClusterConfig) -> io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lock = lock_directory(dir)?;
+        config.bind_directory(dir)?;
+        let raft = Raft::start(
+            dir,
+            config.node_id,
+            &config.consensus_key()?,
+            config.peers(),
+        )?;
+        let replica = Replica::open(
+            dir,
+            segment_bytes,
+            Arc::clone(&raft),
+            config.node_id,
+            config.min_insync_replicas,
+        )?;
+        Ok(Self {
+            cluster_id: config.cluster_id.clone(),
+            nodes: config.advertised_nodes()?,
+            min_insync_replicas: config.min_insync_replicas,
+            mode: Mode::Cluster {
+                raft,
+                replica,
+                _lock: lock,
+            },
+        })
+    }
+
+    pub fn leadership(&self) -> Leadership {
+        match &self.mode {
+            Mode::Single(_) => Leadership {
+                leader: 1,
+                epoch: 0,
+                isr: vec![1],
+            },
+            Mode::Cluster { raft, .. } => {
+                let view = raft.view();
+                Leadership {
+                    leader: view.leader.unwrap_or(-1),
+                    epoch: i32::try_from(view.term).unwrap_or(i32::MAX),
+                    isr: view.isr,
+                }
+            }
+        }
+    }
+
+    pub fn topics(&self) -> Vec<Topic> {
+        match &self.mode {
+            Mode::Single(s) => s.topics(),
+            Mode::Cluster { replica, .. } => replica.topics(),
+        }
+    }
+
+    pub fn create(&self, name: &str, partitions: i32, validate_only: bool) -> Result<Topic, i16> {
+        match &self.mode {
+            Mode::Single(s) => s.create(name, partitions, validate_only),
+            Mode::Cluster { replica, .. } => replica.create(name, partitions, validate_only),
+        }
+    }
+
+    pub fn append(&self, name: &str, p: i32, data: &[u8], acks: i16) -> Result<i64, i16> {
+        match &self.mode {
+            Mode::Single(s) => s.append(name, p, data),
+            Mode::Cluster { replica, .. } => replica.append(name, p, data, acks),
+        }
+    }
+
+    pub fn fetch(
+        &self,
+        name: &str,
+        p: i32,
+        offset: i64,
+        max_bytes: usize,
+    ) -> Result<(i64, Vec<u8>), i16> {
+        match &self.mode {
+            Mode::Single(s) => s.fetch(name, p, offset, max_bytes),
+            Mode::Cluster { replica, .. } => replica.fetch(name, p, offset, max_bytes),
+        }
+    }
+
+    pub fn end_offset(&self, name: &str, p: i32) -> Result<i64, i16> {
+        match &self.mode {
+            Mode::Single(s) => s.end_offset(name, p),
+            Mode::Cluster { replica, .. } => replica.end_offset(name, p),
+        }
+    }
+
+    pub fn offset_at(&self, name: &str, p: i32, timestamp: i64) -> Result<(i64, i64), i16> {
+        match &self.mode {
+            Mode::Single(s) => s.offset_at(name, p, timestamp),
+            Mode::Cluster { replica, .. } => replica.offset_at(name, p, timestamp),
+        }
     }
 }
 

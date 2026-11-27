@@ -25,8 +25,6 @@ use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 
 use crate::{Broker, Topic};
 
-const BROKER_ID: i32 = 1;
-const LEADER_EPOCH: i32 = 0;
 const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_FETCH_WAIT: Duration = Duration::from_secs(30);
@@ -209,8 +207,10 @@ fn api_versions(unsupported_version: bool) -> ApiVersionsResponse {
 
 fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
     let existing = broker.topics();
+    let leadership = broker.leadership();
+    let metadata_for = |t: &Topic| topic_metadata(t, broker, &leadership);
     let topics = match request.topics {
-        None => existing.iter().map(topic_metadata).collect(),
+        None => existing.iter().map(metadata_for).collect(),
         Some(requested) => requested
             .into_iter()
             .map(|topic| {
@@ -223,7 +223,7 @@ fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
                     existing.iter().find(|item| item.id == topic.topic_id)
                 };
                 match found {
-                    Some(item) => topic_metadata(item),
+                    Some(item) => metadata_for(item),
                     None => MetadataResponseTopic::default()
                         .with_name(topic.name)
                         .with_topic_id(topic.topic_id)
@@ -238,26 +238,36 @@ fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
     };
 
     MetadataResponse::default()
-        .with_brokers(vec![
-            MetadataResponseBroker::default()
-                .with_node_id(BROKER_ID.into())
-                .with_host(StrBytes::from_string(broker.advertised_host.clone()))
-                .with_port(broker.advertised_port),
-        ])
+        .with_brokers(
+            broker
+                .nodes
+                .iter()
+                .map(|node| {
+                    MetadataResponseBroker::default()
+                        .with_node_id(node.id.into())
+                        .with_host(StrBytes::from_string(node.host.clone()))
+                        .with_port(node.port)
+                })
+                .collect(),
+        )
         .with_cluster_id(Some(StrBytes::from_string(broker.cluster_id.clone())))
-        .with_controller_id(BROKER_ID.into())
+        .with_controller_id(leadership.leader.into())
         .with_topics(topics)
 }
 
-fn topic_metadata(topic: &Topic) -> MetadataResponseTopic {
+fn topic_metadata(
+    topic: &Topic,
+    broker: &Broker,
+    leadership: &crate::broker::Leadership,
+) -> MetadataResponseTopic {
     let partitions = (0..topic.partitions)
         .map(|partition| {
             MetadataResponsePartition::default()
                 .with_partition_index(partition)
-                .with_leader_id(BROKER_ID.into())
-                .with_leader_epoch(LEADER_EPOCH)
-                .with_replica_nodes(vec![BROKER_ID.into()])
-                .with_isr_nodes(vec![BROKER_ID.into()])
+                .with_leader_id(leadership.leader.into())
+                .with_leader_epoch(leadership.epoch)
+                .with_replica_nodes(broker.nodes.iter().map(|n| n.id.into()).collect())
+                .with_isr_nodes(leadership.isr.iter().map(|id| (*id).into()).collect())
         })
         .collect();
 
@@ -272,11 +282,21 @@ fn create_topics(request: CreateTopicsRequest, broker: &Broker) -> CreateTopicsR
         .topics
         .into_iter()
         .map(|topic| {
-            let result = if !matches!(topic.replication_factor, -1 | 1) {
+            let result = if topic.replication_factor != -1
+                && topic.replication_factor != broker.nodes.len() as i16
+            {
                 Err(ResponseError::InvalidReplicationFactor.code())
             } else if !topic.assignments.is_empty() {
                 Err(ResponseError::InvalidReplicaAssignment.code())
-            } else if !topic.configs.is_empty() {
+            } else if topic.configs.len() > 1
+                || topic.configs.iter().any(|c| {
+                    c.name.as_str() != "min.insync.replicas"
+                        || c.value
+                            .as_ref()
+                            .and_then(|v| v.as_str().parse::<usize>().ok())
+                            != Some(broker.min_insync_replicas)
+                })
+            {
                 Err(ResponseError::InvalidConfig.code())
             } else {
                 broker.create(
@@ -292,7 +312,7 @@ fn create_topics(request: CreateTopicsRequest, broker: &Broker) -> CreateTopicsR
                 Ok(created) => response
                     .with_topic_id(created.id)
                     .with_num_partitions(created.partitions)
-                    .with_replication_factor(1),
+                    .with_replication_factor(broker.nodes.len() as i16),
                 Err(error_code) => response
                     .with_error_code(error_code)
                     .with_error_message(
@@ -325,9 +345,12 @@ fn produce(request: ProduceRequest, broker: &Broker) -> ProduceResponse {
                 .map(|partition| {
                     let result = match (request_error, partition.records) {
                         (Some(error), _) => Err(error.code()),
-                        (None, Some(records)) if !records.is_empty() => {
-                            broker.append(topic.name.as_str(), partition.index, &records)
-                        }
+                        (None, Some(records)) if !records.is_empty() => broker.append(
+                            topic.name.as_str(),
+                            partition.index,
+                            &records,
+                            request.acks,
+                        ),
                         _ => Err(ResponseError::InvalidRecord.code()),
                     };
                     let response = PartitionProduceResponse::default()
@@ -421,6 +444,7 @@ fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
 }
 
 fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResponse {
+    let epoch = broker.leadership().epoch;
     let topics = request
         .topics
         .into_iter()
@@ -433,8 +457,12 @@ fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResp
                         || !matches!(request.isolation_level, 0 | 1)
                     {
                         Err(ResponseError::InvalidRequest.code())
-                    } else if partition.current_leader_epoch > LEADER_EPOCH {
+                    } else if partition.current_leader_epoch > epoch {
                         Err(ResponseError::UnknownLeaderEpoch.code())
+                    } else if partition.current_leader_epoch >= 0
+                        && partition.current_leader_epoch < epoch
+                    {
+                        Err(ResponseError::FencedLeaderEpoch.code())
                     } else {
                         match partition.timestamp {
                             -2 => broker
@@ -457,7 +485,7 @@ fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResp
                         Ok((timestamp, offset)) => response
                             .with_timestamp(timestamp)
                             .with_offset(offset)
-                            .with_leader_epoch(LEADER_EPOCH),
+                            .with_leader_epoch(epoch),
                         Err(error) => response.with_error_code(error),
                     }
                 })

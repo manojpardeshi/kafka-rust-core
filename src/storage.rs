@@ -70,6 +70,39 @@ fn next_offset(base: i64, count: i32) -> io::Result<i64> {
         .ok_or_else(|| invalid("partition offset overflow"))
 }
 
+struct PreparedBatch<'a> {
+    base: i64,
+    raw: &'a [u8],
+    max_timestamp: i64,
+}
+
+fn prepare_batches(mut batches: &[u8], mut end: i64) -> io::Result<(Vec<PreparedBatch<'_>>, i64)> {
+    if batches.is_empty() {
+        return Err(invalid("empty record set"));
+    }
+    let mut prepared = Vec::new();
+    while !batches.is_empty() {
+        let length = batch::length(batches)?;
+        let (raw, rest) = batches
+            .split_at_checked(length)
+            .ok_or_else(|| invalid("truncated record batch"))?;
+        let summary = batch::validate(raw, |_, _| ())?;
+        prepared.push(PreparedBatch {
+            base: end,
+            raw,
+            max_timestamp: summary.max_timestamp,
+        });
+        end = next_offset(end, summary.count)?;
+        batches = rest;
+    }
+    Ok((prepared, end))
+}
+
+/// Validate the entire record set at the intended partition offset before replication.
+pub(crate) fn validate_append(batches: &[u8], end: i64) -> io::Result<()> {
+    prepare_batches(batches, end).map(|_| ())
+}
+
 impl Log {
     pub fn open(dir: &Path, segment_bytes: u64) -> io::Result<Self> {
         if segment_bytes == 0 {
@@ -144,29 +177,18 @@ impl Log {
         Ok(())
     }
 
-    pub fn append(&mut self, mut batches: &[u8]) -> io::Result<i64> {
+    pub fn append(&mut self, batches: &[u8]) -> io::Result<i64> {
         self.healthy()?;
-        if batches.is_empty() {
-            return Err(invalid("empty record set"));
-        }
-        // Validate the whole request before modifying the log, including offset overflow.
-        let mut prepared = Vec::new();
         let first = self.end;
-        let mut end = first;
-        while !batches.is_empty() {
-            let length = batch::length(batches)?;
-            let (raw, rest) = batches
-                .split_at_checked(length)
-                .ok_or_else(|| invalid("truncated record batch"))?;
-            let summary = batch::validate(raw, |_, _| ())?;
-            prepared.push((end, raw, summary.max_timestamp));
-            end = next_offset(end, summary.count)?;
-            batches = rest;
-        }
-
+        let (prepared, end) = prepare_batches(batches, first)?;
         let mut entries = Vec::with_capacity(prepared.len());
         let write_result = (|| -> io::Result<()> {
-            for (base, raw, max_timestamp) in prepared {
+            for PreparedBatch {
+                base,
+                raw,
+                max_timestamp,
+            } in prepared
+            {
                 let size = raw.len() as u64;
                 if self.active_size > 0
                     && size > self.segment_bytes.saturating_sub(self.active_size)

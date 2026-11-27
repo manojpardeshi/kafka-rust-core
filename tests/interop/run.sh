@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 4 || ( $1 != write && $1 != verify ) ]]; then
-  echo "Usage: $0 {write|verify} HOST:PORT TOPIC CHECKPOINT" >&2
+if [[ $# -ne 4 ]]; then
+  echo "Usage: $0 PHASE HOST:PORT[,HOST:PORT...] TOPIC CHECKPOINT" >&2
   exit 2
 fi
+case $1 in
+  write|verify|cluster-seed|cluster-failover|cluster-minority|cluster-rejoin) ;;
+  *) echo "Unknown phase: $1" >&2; exit 2 ;;
+esac
 
 if [[ -z ${JAVA_HOME:-} && -x /usr/libexec/java_home ]]; then
   JAVA_HOME=$(/usr/libexec/java_home -v 21)

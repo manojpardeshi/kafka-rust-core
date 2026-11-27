@@ -43,6 +43,10 @@ public final class KafkaInterop {
         String bootstrap = args[1];
         String topic = args[2];
         Path checkpoint = Path.of(args[3]);
+        if (phase.startsWith("cluster-")) {
+            ClusterInterop.run(phase, bootstrap, new TopicPartition(topic, 0), checkpoint);
+            return;
+        }
         List<TopicPartition> partitions = List.of(new TopicPartition(topic, 0), new TopicPartition(topic, 1));
         switch (phase) {
             case "write" -> write(bootstrap, topic, checkpoint, partitions);
@@ -128,7 +132,7 @@ public final class KafkaInterop {
         return offset;
     }
 
-    private static KafkaProducer<String, byte[]> producer(String bootstrap) {
+    static KafkaProducer<String, byte[]> producer(String bootstrap) {
         return new KafkaProducer<>(Map.of(
                 "bootstrap.servers", bootstrap,
                 "acks", "all",
@@ -139,15 +143,20 @@ public final class KafkaInterop {
     }
 
     private static KafkaConsumer<String, byte[]> consumer(String bootstrap) {
+        return consumer(bootstrap, "read_uncommitted");
+    }
+
+    static KafkaConsumer<String, byte[]> consumer(String bootstrap, String isolationLevel) {
         return new KafkaConsumer<>(Map.of(
                 "bootstrap.servers", bootstrap,
                 "group.protocol", "classic",
                 "enable.auto.commit", false,
                 "auto.offset.reset", "none",
+                "isolation.level", isolationLevel,
                 "check.crcs", true), new StringDeserializer(), new ByteArrayDeserializer());
     }
 
-    private static long append(KafkaProducer<String, byte[]> producer, TopicPartition partition, long offset)
+    static long append(KafkaProducer<String, byte[]> producer, TopicPartition partition, long offset)
             throws Exception {
         ProducerRecord<String, byte[]> record = new ProducerRecord<>(partition.topic(), partition.partition(),
                 key(partition, offset), value(partition, offset), headers(partition, offset));
@@ -158,7 +167,7 @@ public final class KafkaInterop {
         return metadata.offset() + 1;
     }
 
-    private static void checkOffsets(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
+    static void checkOffsets(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
                                      Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end) {
         Map<TopicPartition, Long> actualBeginning = consumer.beginningOffsets(partitions, TIMEOUT);
         Map<TopicPartition, Long> actualEnd = consumer.endOffsets(partitions, TIMEOUT);
@@ -166,7 +175,7 @@ public final class KafkaInterop {
         require(end.equals(actualEnd), "Expected end " + end + ", got " + actualEnd);
     }
 
-    private static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
+    static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
                                 Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end) {
         Map<TopicPartition, Long> next = new HashMap<>(beginning);
         beginning.forEach(consumer::seek);
@@ -217,7 +226,7 @@ public final class KafkaInterop {
                 new RecordHeader("tag", new byte[] {0, (byte) 0xff}), new RecordHeader("nullable", null));
     }
 
-    private static void require(boolean condition, String detail) {
+    static void require(boolean condition, String detail) {
         if (!condition) {
             throw new AssertionError(detail);
         }
