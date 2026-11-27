@@ -1,0 +1,474 @@
+use std::fmt::Display;
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bytes::{Buf, Bytes, BytesMut};
+use kafka_protocol::error::ResponseError;
+use kafka_protocol::messages::api_versions_response::ApiVersion;
+use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::list_offsets_response::{
+    ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
+};
+use kafka_protocol::messages::metadata_response::{
+    MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
+};
+use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+use kafka_protocol::messages::{
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, CreateTopicsRequest, CreateTopicsResponse,
+    FetchRequest, FetchResponse, ListOffsetsRequest, ListOffsetsResponse, MetadataRequest,
+    MetadataResponse, ProduceRequest, ProduceResponse, RequestHeader, ResponseHeader, TopicName,
+};
+use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+
+use crate::{Broker, Topic};
+
+const BROKER_ID: i32 = 1;
+const LEADER_EPOCH: i32 = 0;
+const MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FETCH_WAIT: Duration = Duration::from_secs(30);
+const FETCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+// Fetch v6 uses topic names and predates incremental fetch sessions.
+const SUPPORTED_APIS: &[(ApiKey, i16, i16)] = &[
+    (ApiKey::Produce, 9, 9),
+    (ApiKey::Fetch, 6, 6),
+    (ApiKey::ListOffsets, 6, 6),
+    (ApiKey::Metadata, 12, 12),
+    (ApiKey::ApiVersions, 0, 4),
+    (ApiKey::CreateTopics, 7, 7),
+];
+
+pub fn serve(mut stream: TcpStream, broker: &Broker) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    while let Some(frame) = read_frame(&mut stream)? {
+        if let Some(response) = handle_frame(frame, broker)? {
+            stream.write_all(&(response.len() as i32).to_be_bytes())?;
+            stream.write_all(&response)?;
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(reader: &mut impl Read) -> io::Result<Option<Bytes>> {
+    let mut size = [0; 4];
+    loop {
+        match reader.read(&mut size[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    reader.read_exact(&mut size[1..])?;
+    let size = i32::from_be_bytes(size) as usize;
+    if !(8..=MAX_REQUEST_BYTES).contains(&size) {
+        return Err(invalid_data("invalid Kafka request frame size"));
+    }
+
+    let mut frame = Vec::with_capacity(size.min(8192));
+    reader.take(size as u64).read_to_end(&mut frame)?;
+    if frame.len() != size {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+    }
+    Ok(Some(frame.into()))
+}
+
+fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut>> {
+    let mut prefix = &frame[..8];
+    let key_id = prefix.get_i16();
+    let version = prefix.get_i16();
+    let correlation_id = prefix.get_i32();
+    let &(api, min, max) = SUPPORTED_APIS
+        .iter()
+        .find(|(api, _, _)| *api as i16 == key_id)
+        .ok_or_else(|| invalid_data(format!("unsupported Kafka API key {key_id}")))?;
+
+    if !(min..=max).contains(&version) {
+        // New clients can start with an ApiVersions version we cannot decode.
+        // Kafka specifies a version-zero response with the supported range.
+        if api == ApiKey::ApiVersions {
+            let response = api_versions(true);
+            return encode_response(api, 0, correlation_id, &response).map(Some);
+        }
+        return Err(invalid_data(format!(
+            "unsupported version {version} for Kafka API {key_id}"
+        )));
+    }
+
+    RequestHeader::decode(&mut frame, api.request_header_version(version)).map_err(invalid_data)?;
+    let response = match api {
+        ApiKey::ApiVersions => {
+            let _: ApiVersionsRequest = decode_body(&mut frame, version)?;
+            encode_response(api, version, correlation_id, &api_versions(false))
+        }
+        ApiKey::Metadata => encode_response(
+            api,
+            version,
+            correlation_id,
+            &metadata(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::CreateTopics => encode_response(
+            api,
+            version,
+            correlation_id,
+            &create_topics(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::Produce => {
+            let request: ProduceRequest = decode_body(&mut frame, version)?;
+            let acks = request.acks;
+            let response = produce(request, broker);
+            if acks == 0 {
+                if response.responses.iter().any(|topic| {
+                    topic
+                        .partition_responses
+                        .iter()
+                        .any(|partition| partition.error_code != 0)
+                }) {
+                    return Err(invalid_data("unacknowledged Produce failed"));
+                }
+                return Ok(None);
+            }
+            encode_response(api, version, correlation_id, &response)
+        }
+        ApiKey::Fetch => encode_response(
+            api,
+            version,
+            correlation_id,
+            &fetch(decode_body(&mut frame, version)?, broker),
+        ),
+        ApiKey::ListOffsets => encode_response(
+            api,
+            version,
+            correlation_id,
+            &list_offsets(decode_body(&mut frame, version)?, broker),
+        ),
+        _ => unreachable!("every advertised API has a handler"),
+    }?;
+    Ok(Some(response))
+}
+
+fn decode_body<T: Decodable>(frame: &mut Bytes, version: i16) -> io::Result<T> {
+    let request = T::decode(frame, version).map_err(invalid_data)?;
+    if frame.has_remaining() {
+        return Err(invalid_data("trailing bytes in Kafka request"));
+    }
+    Ok(request)
+}
+
+fn encode_response(
+    api: ApiKey,
+    version: i16,
+    correlation_id: i32,
+    response: &impl Encodable,
+) -> io::Result<BytesMut> {
+    let header = ResponseHeader::default().with_correlation_id(correlation_id);
+    let header_version = api.response_header_version(version);
+    let size = header.compute_size(header_version).map_err(invalid_data)?
+        + response.compute_size(version).map_err(invalid_data)?;
+    if size > MAX_RESPONSE_BYTES {
+        return Err(invalid_data("Kafka response exceeds the frame size limit"));
+    }
+
+    let mut output = BytesMut::with_capacity(size);
+    header
+        .encode(&mut output, header_version)
+        .map_err(invalid_data)?;
+    response
+        .encode(&mut output, version)
+        .map_err(invalid_data)?;
+    Ok(output)
+}
+
+fn invalid_data(error: impl Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+fn api_versions(unsupported_version: bool) -> ApiVersionsResponse {
+    let api_keys = SUPPORTED_APIS
+        .iter()
+        .filter(|(api, _, _)| !unsupported_version || *api == ApiKey::ApiVersions)
+        .map(|&(api, min, max)| {
+            ApiVersion::default()
+                .with_api_key(api as i16)
+                .with_min_version(min)
+                .with_max_version(max)
+        })
+        .collect();
+    ApiVersionsResponse::default()
+        .with_error_code(if unsupported_version {
+            ResponseError::UnsupportedVersion.code()
+        } else {
+            0
+        })
+        .with_api_keys(api_keys)
+}
+
+fn metadata(request: MetadataRequest, broker: &Broker) -> MetadataResponse {
+    let existing = broker.topics();
+    let topics = match request.topics {
+        None => existing.iter().map(topic_metadata).collect(),
+        Some(requested) => requested
+            .into_iter()
+            .map(|topic| {
+                let found = if topic.topic_id.is_nil() {
+                    topic
+                        .name
+                        .as_ref()
+                        .and_then(|name| existing.iter().find(|item| item.name == name.as_str()))
+                } else {
+                    existing.iter().find(|item| item.id == topic.topic_id)
+                };
+                match found {
+                    Some(item) => topic_metadata(item),
+                    None => MetadataResponseTopic::default()
+                        .with_name(topic.name)
+                        .with_topic_id(topic.topic_id)
+                        .with_error_code(if topic.topic_id.is_nil() {
+                            ResponseError::UnknownTopicOrPartition.code()
+                        } else {
+                            ResponseError::UnknownTopicId.code()
+                        }),
+                }
+            })
+            .collect(),
+    };
+
+    MetadataResponse::default()
+        .with_brokers(vec![
+            MetadataResponseBroker::default()
+                .with_node_id(BROKER_ID.into())
+                .with_host(StrBytes::from_string(broker.advertised_host.clone()))
+                .with_port(broker.advertised_port),
+        ])
+        .with_cluster_id(Some(StrBytes::from_string(broker.cluster_id.clone())))
+        .with_controller_id(BROKER_ID.into())
+        .with_topics(topics)
+}
+
+fn topic_metadata(topic: &Topic) -> MetadataResponseTopic {
+    let partitions = (0..topic.partitions)
+        .map(|partition| {
+            MetadataResponsePartition::default()
+                .with_partition_index(partition)
+                .with_leader_id(BROKER_ID.into())
+                .with_leader_epoch(LEADER_EPOCH)
+                .with_replica_nodes(vec![BROKER_ID.into()])
+                .with_isr_nodes(vec![BROKER_ID.into()])
+        })
+        .collect();
+
+    MetadataResponseTopic::default()
+        .with_name(Some(TopicName(StrBytes::from_string(topic.name.clone()))))
+        .with_topic_id(topic.id)
+        .with_partitions(partitions)
+}
+
+fn create_topics(request: CreateTopicsRequest, broker: &Broker) -> CreateTopicsResponse {
+    let results = request
+        .topics
+        .into_iter()
+        .map(|topic| {
+            let result = if !matches!(topic.replication_factor, -1 | 1) {
+                Err(ResponseError::InvalidReplicationFactor.code())
+            } else if !topic.assignments.is_empty() {
+                Err(ResponseError::InvalidReplicaAssignment.code())
+            } else if !topic.configs.is_empty() {
+                Err(ResponseError::InvalidConfig.code())
+            } else {
+                broker.create(
+                    topic.name.as_str(),
+                    topic.num_partitions,
+                    request.validate_only,
+                )
+            };
+            let response = CreatableTopicResult::default()
+                .with_name(topic.name)
+                .with_error_message(None);
+            match result {
+                Ok(created) => response
+                    .with_topic_id(created.id)
+                    .with_num_partitions(created.partitions)
+                    .with_replication_factor(1),
+                Err(error_code) => response
+                    .with_error_code(error_code)
+                    .with_error_message(
+                        ResponseError::try_from_code(error_code)
+                            .map(|error| StrBytes::from_string(error.to_string())),
+                    )
+                    .with_configs(None),
+            }
+        })
+        .collect();
+    CreateTopicsResponse::default().with_topics(results)
+}
+
+fn produce(request: ProduceRequest, broker: &Broker) -> ProduceResponse {
+    let request_error = if !matches!(request.acks, -1..=1) {
+        Some(ResponseError::InvalidRequiredAcks)
+    } else if request.transactional_id.is_some() {
+        Some(ResponseError::UnsupportedForMessageFormat)
+    } else {
+        None
+    };
+
+    let topics = request
+        .topic_data
+        .into_iter()
+        .map(|topic| {
+            let partitions = topic
+                .partition_data
+                .into_iter()
+                .map(|partition| {
+                    let result = match (request_error, partition.records) {
+                        (Some(error), _) => Err(error.code()),
+                        (None, Some(records)) if !records.is_empty() => {
+                            broker.append(topic.name.as_str(), partition.index, &records)
+                        }
+                        _ => Err(ResponseError::InvalidRecord.code()),
+                    };
+                    let response = PartitionProduceResponse::default()
+                        .with_index(partition.index)
+                        .with_base_offset(-1);
+                    match result {
+                        Ok(offset) => response.with_base_offset(offset).with_log_start_offset(0),
+                        Err(error) => response.with_error_code(error),
+                    }
+                })
+                .collect();
+            TopicProduceResponse::default()
+                .with_name(topic.name)
+                .with_partition_responses(partitions)
+        })
+        .collect();
+    ProduceResponse::default().with_responses(topics)
+}
+
+fn fetch(request: FetchRequest, broker: &Broker) -> FetchResponse {
+    let max_bytes = (request.max_bytes.max(0) as usize).min(MAX_REQUEST_BYTES);
+    let min_bytes = (request.min_bytes.max(0) as usize).min(max_bytes);
+    let wait = Duration::from_millis(request.max_wait_ms.max(0) as u64).min(MAX_FETCH_WAIT);
+    let deadline = Instant::now() + wait;
+
+    loop {
+        let mut remaining = max_bytes;
+        let mut returned_data = false;
+        let mut hit_limit = false;
+        let mut has_errors = false;
+        let responses = request
+            .topics
+            .iter()
+            .map(|topic| {
+                let partitions = topic
+                    .partitions
+                    .iter()
+                    .map(|partition| {
+                        let limit = (partition.partition_max_bytes.max(0) as usize).min(remaining);
+                        let result = if i32::from(request.replica_id) != -1
+                            || !matches!(request.isolation_level, 0 | 1)
+                            || request.max_bytes < 0
+                            || request.min_bytes < 0
+                            || request.max_wait_ms < 0
+                            || partition.partition_max_bytes < 0
+                        {
+                            Err(ResponseError::InvalidRequest.code())
+                        } else {
+                            broker.fetch(
+                                topic.topic.as_str(),
+                                partition.partition,
+                                partition.fetch_offset,
+                                limit,
+                            )
+                        };
+                        let response =
+                            PartitionData::default().with_partition_index(partition.partition);
+                        match result {
+                            Ok((end, mut records)) => {
+                                if returned_data && records.len() > limit {
+                                    records = Vec::new();
+                                    hit_limit = true;
+                                }
+                                remaining = remaining.saturating_sub(records.len());
+                                returned_data |= !records.is_empty();
+                                response
+                                    .with_high_watermark(end)
+                                    .with_last_stable_offset(end)
+                                    .with_log_start_offset(0)
+                                    .with_records(Some(records.into()))
+                            }
+                            Err(error) => {
+                                has_errors = true;
+                                response.with_error_code(error).with_high_watermark(-1)
+                            }
+                        }
+                    })
+                    .collect();
+                FetchableTopicResponse::default()
+                    .with_topic(topic.topic.clone())
+                    .with_partitions(partitions)
+            })
+            .collect();
+
+        let time_left = deadline.saturating_duration_since(Instant::now());
+        if has_errors || hit_limit || max_bytes - remaining >= min_bytes || time_left.is_zero() {
+            return FetchResponse::default().with_responses(responses);
+        }
+        thread::sleep(time_left.min(FETCH_POLL_INTERVAL));
+    }
+}
+
+fn list_offsets(request: ListOffsetsRequest, broker: &Broker) -> ListOffsetsResponse {
+    let topics = request
+        .topics
+        .into_iter()
+        .map(|topic| {
+            let partitions = topic
+                .partitions
+                .into_iter()
+                .map(|partition| {
+                    let result = if i32::from(request.replica_id) != -1
+                        || !matches!(request.isolation_level, 0 | 1)
+                    {
+                        Err(ResponseError::InvalidRequest.code())
+                    } else if partition.current_leader_epoch > LEADER_EPOCH {
+                        Err(ResponseError::UnknownLeaderEpoch.code())
+                    } else {
+                        match partition.timestamp {
+                            -2 => broker
+                                .end_offset(topic.name.as_str(), partition.partition_index)
+                                .map(|_| (-1, 0)),
+                            -1 => broker
+                                .end_offset(topic.name.as_str(), partition.partition_index)
+                                .map(|end| (-1, end)),
+                            timestamp if timestamp >= 0 => broker.offset_at(
+                                topic.name.as_str(),
+                                partition.partition_index,
+                                timestamp,
+                            ),
+                            _ => Err(ResponseError::InvalidRequest.code()),
+                        }
+                    };
+                    let response = ListOffsetsPartitionResponse::default()
+                        .with_partition_index(partition.partition_index);
+                    match result {
+                        Ok((timestamp, offset)) => response
+                            .with_timestamp(timestamp)
+                            .with_offset(offset)
+                            .with_leader_epoch(LEADER_EPOCH),
+                        Err(error) => response.with_error_code(error),
+                    }
+                })
+                .collect();
+            ListOffsetsTopicResponse::default()
+                .with_name(topic.name)
+                .with_partitions(partitions)
+        })
+        .collect();
+    ListOffsetsResponse::default().with_topics(topics)
+}
+
+#[cfg(test)]
+mod tests;
