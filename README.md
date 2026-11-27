@@ -1,113 +1,45 @@
-# kafka-rust-core
+# Git branches for Kafka
 
-An independent Kafka-compatible broker written in Rust. The project is moving to **diskless brokers** that store records in object storage and coordinate offsets through PostgreSQL. The product goal is a single broker binary with transactions, durable queues and compaction across Azure Blob, S3 and GCS.
+At 09:00, a bad deploy starts writing incorrect orders. You want to run the fixed consumer against the stream it would have seen at 08:59. **kafka-rust-core is building writable, point-in-time branches for that replay.** Fork one topic or a whole mirrored cluster, give the consumer a branch bootstrap address, and throw the branch away when the test is over.
+
+**Project status:** The diskless Rust broker runs today. Branches, mirror mode and the `kbr` CLI are the next milestone. The animation illustrates the proposed behavior.
+
+![Design preview. Production and an incident branch share orders through offset 41. Production writes C at offset 42 while the branch writes a correction at its own offset 42. Deleting the branch preserves production's history.](docs/assets/branch-preview.gif)
+
+## The workflow we're building
+
+```sh
+# Proposed CLI. Fork the orders topic at a retained point in the mirror's history.
+kbr branch create incident-4521 --from prod --topic orders --at 2026-11-27T09:00:00Z
+
+# Point a stock Kafka client at the bootstrap address returned by create.
+kafka-console-consumer.sh --bootstrap-server localhost:19092 \
+  --topic orders --from-beginning
+
+# Run the fixed consumer, write test events, then discard the replay.
+kbr branch delete incident-4521
+```
+
+The design shares immutable record batches already in object storage. Creating a branch records where each partition forked. Production and the branch can then append different records at the same next offset. **Zero payload bytes copied at fork** is the acceptance target. Mirroring the source, retaining shared history, and writing new branch records all have a cost.
+
+Mirror mode is the intended way to try this with an existing MSK, Confluent, or self-hosted Kafka cluster. Keep producing to your cluster. Import the selected topics once, follow new records, and fork the retained mirror for a pull request, an incident replay, or a backfill rehearsal. A branch isolates stream writes and consumer offsets. A consumer that sends email or charges a card still needs sandbox credentials for those systems.
+
+## What you can run today
+
+The first diskless slice uploads each batch to Azure Blob storage and publishes its offset through PostgreSQL. We killed the broker at the two points where a producer could reasonably be unsure whether its write succeeded. A stock Kafka Java 4.4.0 producer stayed alive while a fresh broker with an empty working directory recovered the topic.
+
+| When we killed the broker | What a fresh consumer saw before retry | What the original producer got |
+| --- | --- | --- |
+| After uploading the blob, before committing its offset | Only the seed record at offset 0 | Its retry committed at offset 1 |
+| After committing the offset, before acknowledging the producer | The seed at 0 and the new record at 1 | Its retry returned the existing offset 1 |
+
+In both runs the next write got offset 2. The final history contained three records and no duplicate. This was tested with PostgreSQL 17.12 and Azurite 3.35.0 on a headless M2 Pro. [Reproduce the crash tests](tests/interop/README.md#diskless-crash-recovery)
 
 | Capability | Status |
 | --- | --- |
-| Kafka Java 4.4.0 produce, fetch, topic creation and offset lookup | Shipped in v0.2.0 with local partition storage |
-| Three-voter Rust cluster, leader failover and recovery | Verified on the M2 Pro in v0.2.0 |
-| Diskless one-partition topics, PostgreSQL manifests and idempotent writes | Development slice tested against Azurite |
-| Diskless consumer groups and real Azure Blob qualification | Planned for v0.3.0 |
-| Interchangeable brokers, transactions, share groups and compaction | Planned after the first diskless release |
+| One-partition diskless topics, produce, fetch, offset lookup and idempotent retries | Tested on `main` with PostgreSQL and Azurite |
+| Disk-backed three-broker replication and leader failover | Shipped in [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
+| Writable branches, group-offset isolation, mirroring and the one-command demo | Planned for v0.3.0 |
+| Schema-aware masked branches | Planned for v0.4.0 |
 
-The [diskless roadmap](ROADMAP.md) defines the releases and correctness tests. The standalone and cluster examples run the v0.2.0 disk-backed modes.
-
-## Run the diskless development slice
-
-Start PostgreSQL and an Azure Blob-compatible test endpoint. Provision a database and a Blob container first. For local PostgreSQL and Azurite, see the [repeatable setup and crash tests](tests/interop/README.md#diskless-crash-recovery).
-
-```sh
-export KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_slice?sslmode=disable'
-export KAFKA_AZURE_USE_EMULATOR=true
-export KAFKA_AZURE_ENDPOINT='http://127.0.0.1:21000/devstoreaccount1'
-export KAFKA_AZURE_CONTAINER=kafka-slice
-cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
-```
-
-Create topics with one partition and replication factor one. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
-
-The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Uploads that never become visible, including redundant uploads on retries, can occupy storage until a future garbage collector reclaims them. Use a private PostgreSQL connection for this slice. Consumer groups, transactions and production Azure qualification are later release gates.
-
-## Run the broker
-
-Install Rust with rustup, clone this repository, and run:
-
-```sh
-cargo build --release --locked
-./target/release/kafka-broker --data-dir ./data
-```
-
-The broker listens on `127.0.0.1:9092`. For a client on another machine, set both addresses to the host and port that the client can reach:
-
-```sh
-./target/release/kafka-broker --listen "$BROKER_ENDPOINT" \
-  --advertise "$BROKER_ENDPOINT" --data-dir ./data --segment-bytes 1048576
-```
-
-The listener uses plaintext. Each running broker needs an exclusive data directory. Reuse that directory on restart to recover cluster and topic IDs, record offsets, and data.
-
-## Run three brokers
-
-Each cluster member needs its own data directory, Kafka listener and internal Raft listener. The example below generates the three configurations for a single machine. Run it once from the repository root.
-
-```sh
-python3 - <<'PYTHON'
-from pathlib import Path
-import json, uuid
-root = Path("data/cluster")
-root.mkdir(parents=True, exist_ok=False)
-nodes = [dict(id=i, peer=f"127.0.0.1:{9400+i}", advertise=f"127.0.0.1:{9300+i}") for i in (1, 2, 3)]
-cluster = str(uuid.uuid4())
-for i in (1, 2, 3):
-    config = dict(cluster_id=cluster, node_id=i, min_insync_replicas=2, nodes=nodes)
-    (root / f"node-{i}.json").write_text(json.dumps(config, indent=2))
-PYTHON
-for i in 1 2 3; do
-  ./target/release/kafka-broker --cluster-config "data/cluster/node-$i.json" \
-    --listen "127.0.0.1:$((9300+i))" --data-dir "data/cluster/member-$i" &
-done
-```
-
-Bootstrap clients with `127.0.0.1:9301,127.0.0.1:9302,127.0.0.1:9303`. On a headless remote host, use SSH local forwards for all three advertised Kafka endpoints. Run the same commands with the same configurations and member directories to restart. Keep the plaintext peer listeners private.
-
-### Replication and durability
-
-The three static voters use one Rust Raft group for topic metadata and record batches. Its elected leader is the controller and leads every partition. All topics have three replicas. All members apply committed entries in order to local Kafka partition segments. Metadata reports the leader, its epoch and the current in-sync replica IDs. Leader reads require confirmation from a current quorum, and the fetch high watermark is the end of the partition's committed records.
-
-With `min_insync_replicas=2`, two durable voters can acknowledge an `acks=all` write. A single survivor loses write availability. Configuring three requires all three in-sync voters for that acknowledgment. All writes, including `acks=1`, use majority replication. A client that loses an acknowledgment should treat the outcome as uncertain.
-
-Use stable member identities and disks. This release keeps the full Raft history in memory and on disk, and rebuilds the derived partition segments from committed history at startup. It targets small clusters and bounded datasets. The diskless roadmap moves coordination to PostgreSQL and payloads to object storage.
-
-## Client configuration
-
-Use Kafka Java client 4.4.0. Create topics explicitly with replication factor one in standalone mode and three in cluster mode. Set `enable.idempotence=false`, `compression.type=none`, and `acks=all` on producers. On consumers, use `assign` and `seek` with `enable.auto.commit=false`. The current interface supports API negotiation, topic metadata and creation, producing, fetching, and offset lookup.
-
-Each partition stores Kafka magic-2 batches in offset-named segment files. Appends are serialized per partition. A successful acknowledged write has been synced to local disk. On startup, the broker verifies checksums, rebuilds the in-memory batch index, and discards an incomplete tail of the active segment. Corruption in a sealed segment fails recovery.
-
-## Verify a build
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-```
-
-For the two-host durability test, set `BROKER_ENDPOINT` to a reachable address, pick a fresh topic, and use an absolute local checkpoint path. Start the broker with a 1048576-byte segment limit. On the client host with Maven and JDK 21, run:
-
-```sh
-tests/interop/run.sh write "$BROKER_ENDPOINT" "$TOPIC" "$CHECKPOINT"
-```
-
-Send SIGKILL to the test broker, restart the same binary against its original data directory, then run:
-
-```sh
-tests/interop/run.sh verify "$BROKER_ENDPOINT" "$TOPIC" "$CHECKPOINT"
-```
-
-Run `tests/interop/cluster.sh` for the three-process leader failover, quorum loss, and replica rejoin test. See the [interoperability guide](tests/interop/README.md) for separate phases against a remote cluster.
-
-Use a fresh topic and checkpoint for each run. Record `git rev-parse HEAD` on both machines to identify the exact build and harness.
-
-## License
-
-The published v0.1.0 and v0.2.0 releases use the [MIT license](LICENSE). The [roadmap](ROADMAP.md) records the proposed license for the diskless release line.
+[Run the broker](docs/run-broker.md) · [Branch design and release gates](ROADMAP.md) · [MIT license](LICENSE)
