@@ -68,7 +68,7 @@ start_broker() {
   broker_work="$scenario/$name"
   broker_log="$scenario/$name.log"
   mkdir -- "$broker_work"
-  chmod a-w -- "$broker_work"
+  chmod a-w "$broker_work"
   (
     cd -- "$broker_work"
     unset KAFKA_TEST_PAUSE_AT
