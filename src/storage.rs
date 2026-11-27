@@ -37,7 +37,7 @@ fn segment_path(dir: &Path, base: i64) -> PathBuf {
     dir.join(format!("{base:020}.log"))
 }
 
-fn ensure_directory(dir: &Path) -> io::Result<()> {
+pub(crate) fn ensure_directory(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
@@ -178,6 +178,10 @@ impl Log {
     }
 
     pub fn append(&mut self, batches: &[u8]) -> io::Result<i64> {
+        self.append_at_epoch(batches, 0)
+    }
+
+    pub(crate) fn append_at_epoch(&mut self, batches: &[u8], epoch: i32) -> io::Result<i64> {
         self.healthy()?;
         let first = self.end;
         let (prepared, end) = prepare_batches(batches, first)?;
@@ -198,9 +202,14 @@ impl Log {
                     self.active_base = base;
                     self.active_size = 0;
                 }
-                // The base offset is outside Kafka's CRC-covered range.
-                self.active.write_all(&base.to_be_bytes())?;
-                self.active.write_all(&raw[8..])?;
+                // Kafka's CRC starts at attributes (byte 21). Assign the offset and
+                // partition leader epoch while preserving the batch length and checksum.
+                let mut header = [0; 16];
+                header[..8].copy_from_slice(&base.to_be_bytes());
+                header[8..12].copy_from_slice(&raw[8..12]);
+                header[12..].copy_from_slice(&epoch.to_be_bytes());
+                self.active.write_all(&header)?;
+                self.active.write_all(&raw[16..])?;
                 entries.push(Entry {
                     base,
                     segment: self.active_base,

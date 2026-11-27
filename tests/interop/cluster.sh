@@ -103,3 +103,11 @@ kill_node "$follower"
 start_node "$initial"
 start_node "$follower"
 "$directory/run.sh" cluster-rejoin "$bootstrap" "$topic" "$checkpoint"
+
+for id in 1 2 3; do
+  kill_node "$id"
+done
+for id in 1 2 3; do
+  start_node "$id"
+done
+"$directory/run.sh" cluster-audit "$bootstrap" "$topic" "$checkpoint"

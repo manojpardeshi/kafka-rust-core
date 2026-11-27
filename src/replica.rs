@@ -62,14 +62,26 @@ impl Replica {
             .name("replica-apply".into())
             .spawn(move || {
                 let mut delay = Duration::from_millis(100);
+                let mut failures = 0;
                 loop {
                     thread::sleep(delay);
                     let Some(replica) = weak.upgrade() else { break };
-                    delay = if replica.local_state().is_err() {
-                        Duration::from_secs(1)
+                    if replica.local_state().is_err() {
+                        failures += 1;
+                        if failures >= 3 {
+                            // This node can still vote and win elections even if its local
+                            // store cannot serve the committed state. Allow a healthy leader.
+                            eprintln!(
+                                "broker {} stopping after {failures} consecutive replica recovery failures",
+                                replica.node_id
+                            );
+                            std::process::exit(1);
+                        }
+                        delay = Duration::from_secs(1);
                     } else {
-                        Duration::from_millis(100)
-                    };
+                        failures = 0;
+                        delay = Duration::from_millis(100);
+                    }
                 }
             })?;
         Ok(replica)
@@ -79,8 +91,8 @@ impl Replica {
         if state.dirty {
             state.reset()?;
         }
-        for (index, entry) in raft.committed_since(state.applied) {
-            state.apply(index, &entry)?;
+        for (index, term, entry) in raft.committed_since(state.applied) {
+            state.apply(index, term, &entry)?;
         }
         Ok(())
     }

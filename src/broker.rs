@@ -105,7 +105,7 @@ fn load_partitions(
 
 impl Single {
     fn open(dir: &Path, segment_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        crate::storage::ensure_directory(dir)?;
         let lock = lock_directory(dir)?;
         let manifest: Manifest = match File::open(dir.join("metadata.json")) {
             Ok(file) => serde_json::from_reader(file)?,
@@ -297,7 +297,7 @@ impl Broker {
     }
 
     pub fn open_cluster(dir: &Path, segment_bytes: u64, config: ClusterConfig) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
+        crate::storage::ensure_directory(dir)?;
         let lock = lock_directory(dir)?;
         config.bind_directory(dir)?;
         let raft = Raft::start(

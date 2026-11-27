@@ -104,7 +104,7 @@ fn three_voters_fail_over_catch_up_and_fence_a_minority() {
     let second = leader(&nodes, 2).unwrap();
     let r = nodes[second].as_ref().unwrap();
     r.read_barrier().unwrap();
-    assert_eq!(r.committed_since(idx - 1)[0].1, b"before");
+    assert_eq!(r.committed_since(idx - 1)[0].2, b"before");
     assert_eq!(r.propose(b"bad".to_vec(), 3), Err(19));
     let idx = r.propose(b"after".to_vec(), 2).unwrap();
     nodes[first] = Some(start(first));
@@ -114,7 +114,7 @@ fn three_voters_fail_over_catch_up_and_fence_a_minority() {
             .unwrap()
             .committed_since(idx - 1)
             .iter()
-            .any(|e| e.1 == b"after")
+            .any(|e| e.2 == b"after")
     });
     for (i, n) in nodes.iter_mut().enumerate() {
         if i != second {
@@ -173,7 +173,7 @@ fn voting_and_append_matching_preserve_the_committed_prefix() {
     );
     // A heartbeat covering just index 1 must never commit the follower's divergent suffix.
     assert!(append(2, 2, 1, 1, 2, &[]).unwrap().ok);
-    assert_eq!(node.committed_since(0), vec![(1, b"a".to_vec())]);
+    assert_eq!(node.committed_since(0), vec![(1, 1, b"a".to_vec())]);
     assert!(!append(1, 1, 2, 1, 2, &[]).unwrap().ok);
     assert!(!vote(1, 3, 1, 1));
     assert!(vote(2, 3, 2, 2));
@@ -185,6 +185,62 @@ fn voting_and_append_matching_preserve_the_committed_prefix() {
     assert!(append(2, 3, 0, 0, 1, &[entry(3, b"overwrites committed")]).is_err());
     assert_eq!(
         node.committed_since(0),
-        vec![(1, b"a".to_vec()), (2, b"replacement".to_vec())]
+        vec![(1, 1, b"a".to_vec()), (2, 2, b"replacement".to_vec())]
     );
+}
+
+#[test]
+fn prefix_rejections_keep_a_repairing_majority_in_the_same_term() {
+    let leader_dir = TempDir::new().unwrap();
+    let follower_dir = TempDir::new().unwrap();
+    let peers = ports();
+    // An open listener that never replies forces each parallel round to wait for the RPC timeout.
+    let _silent = TcpListener::bind(peers[&3]).unwrap();
+    let leader = Raft::start(leader_dir.path(), 1, "repair", peers.clone()).unwrap();
+    let follower = Raft::start(follower_dir.path(), 2, "repair", peers).unwrap();
+    let _leader_rounds = leader.rounds.lock().unwrap();
+    let _follower_rounds = follower.rounds.lock().unwrap();
+    let seed = |node: &Raft, terms: &[u64]| {
+        let mut s = node.state.lock().unwrap();
+        let mut hard = s.hard.clone();
+        hard.term = 12;
+        hard.vote = (node.id == 1).then_some(1);
+        let entries: Vec<_> = terms
+            .iter()
+            .map(|&term| Entry {
+                term,
+                data: Arc::from([]),
+            })
+            .collect();
+        s.store(hard, 1, &entries).unwrap();
+    };
+    seed(&leader, &[1, 2, 4, 6, 8, 10, 12]);
+    seed(&follower, &[1, 3, 5, 7, 9, 11]);
+    {
+        let mut s = leader.state.lock().unwrap();
+        s.leader = Some(1);
+        s.quorum_contact = Instant::now();
+        for id in [2, 3] {
+            s.progress.insert(
+                id,
+                Peer {
+                    next: 7,
+                    matched: 0,
+                    seen: None,
+                },
+            );
+        }
+    }
+    let started = Instant::now();
+    for _ in 0..5 {
+        // Five distinct conflicting terms require five consecutive prefix rejections.
+        assert_eq!(leader.replicate(12), Ok(1));
+        assert!(leader.committed_since(0).is_empty());
+        assert_eq!(leader.view().isr, [1]);
+    }
+    assert!(started.elapsed() > CONTACT_WINDOW);
+    assert_eq!(leader.view().leader, Some(1));
+    assert_eq!(leader.replicate(12), Ok(2));
+    assert_eq!(leader.committed_since(0).len(), 7);
+    assert_eq!(leader.view().isr, [1, 2]);
 }

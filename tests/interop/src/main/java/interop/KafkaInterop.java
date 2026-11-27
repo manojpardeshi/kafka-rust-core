@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
@@ -175,8 +176,14 @@ public final class KafkaInterop {
         require(end.equals(actualEnd), "Expected end " + end + ", got " + actualEnd);
     }
 
-    static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
+    private static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
                                 Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end) {
+        consume(consumer, partitions, beginning, end, record -> {});
+    }
+
+    static void consume(KafkaConsumer<String, byte[]> consumer, List<TopicPartition> partitions,
+                        Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end,
+                        Consumer<ConsumerRecord<String, byte[]>> check) {
         Map<TopicPartition, Long> next = new HashMap<>(beginning);
         beginning.forEach(consumer::seek);
         long deadline = System.nanoTime() + TIMEOUT.toNanos();
@@ -187,6 +194,7 @@ public final class KafkaInterop {
                     long offset = next.get(partition);
                     require(offset < end.get(partition), "Unexpected extra record at " + partition + "@" + offset);
                     checkRecord(record, partition, offset);
+                    check.accept(record);
                     next.put(partition, offset + 1);
                 }
             }

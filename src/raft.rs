@@ -58,7 +58,7 @@ struct State {
     log: Vec<Entry>,
     leader: Option<i32>,
     deadline: Instant,
-    confirmed: Instant,
+    quorum_contact: Instant,
     progress: BTreeMap<i32, Peer>,
     advertised_isr: Vec<i32>,
     failed: bool,
@@ -108,7 +108,7 @@ impl State {
         if self.failed {
             return Err(STORAGE);
         }
-        if self.leader != Some(id) || self.confirmed.elapsed() >= CONTACT_WINDOW {
+        if self.leader != Some(id) || self.quorum_contact.elapsed() >= CONTACT_WINDOW {
             return Err(WRONG_LEADER);
         }
         Ok(self.hard.term)
@@ -169,7 +169,7 @@ impl Raft {
                 log,
                 leader: None,
                 deadline: election_deadline(),
-                confirmed: Instant::now(),
+                quorum_contact: Instant::now(),
                 progress: BTreeMap::new(),
                 advertised_isr: vec![],
                 failed: false,
@@ -249,7 +249,7 @@ impl Raft {
         }
     }
 
-    pub fn committed_since(&self, after: u64) -> Vec<(u64, Vec<u8>)> {
+    pub fn committed_since(&self, after: u64) -> Vec<(u64, u64, Vec<u8>)> {
         let s = self.state.lock().unwrap();
         if after >= s.hard.commit {
             return vec![];
@@ -257,7 +257,7 @@ impl Raft {
         s.log[after as usize..s.hard.commit as usize]
             .iter()
             .enumerate()
-            .map(|(i, e)| (after + i as u64 + 1, e.data.to_vec()))
+            .map(|(i, e)| (after + i as u64 + 1, e.term, e.data.to_vec()))
             .collect()
     }
 
@@ -443,7 +443,7 @@ impl Raft {
             })
             .collect();
         s.leader = Some(self.id);
-        s.confirmed = Instant::now();
+        s.quorum_contact = Instant::now();
         drop(s);
         let _ = self.replicate(term);
         Ok(())
@@ -509,25 +509,26 @@ impl Raft {
         let now = Instant::now();
         let mut successes = 1;
         for (id, matched, reply) in replies {
-            let p = s.progress.get_mut(&id).unwrap();
             if let Ok(r) = reply
                 && r.term == term
+                && (!r.ok || r.next == matched + 1)
             {
-                if r.ok && r.next == matched + 1 {
+                // Even a prefix rejection confirms current-term contact with this
+                // voter. It grants time for repair, but certifies no log entries.
+                s.quorum_contact = now;
+                let p = s.progress.get_mut(&id).unwrap();
+                if r.ok {
                     p.matched = matched;
                     p.next = matched + 1;
                     p.seen = Some(now);
                     successes += 1;
-                } else if !r.ok {
+                } else {
                     p.next = r.next.clamp(1, p.next.saturating_sub(1).max(1));
                     // A voter with a mismatching prefix must prove its durable position again.
                     p.matched = p.matched.min(p.next - 1);
                     p.seen = None;
                 }
             }
-        }
-        if successes >= 2 {
-            s.confirmed = now;
         }
         // In a three-voter cluster the highest follower match plus the leader forms a majority.
         let quorum = s.progress.values().map(|p| p.matched).max().unwrap_or(0);

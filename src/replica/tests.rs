@@ -4,6 +4,7 @@ use tempfile::tempdir;
 
 fn batch(value: u8) -> Vec<u8> {
     let mut batch = vec![0; 61];
+    batch[12..16].copy_from_slice(&(-1_i32).to_be_bytes());
     batch[16] = 2;
     batch[27..35].copy_from_slice(&100_i64.to_be_bytes());
     batch[35..43].copy_from_slice(&100_i64.to_be_bytes());
@@ -36,17 +37,17 @@ fn replay_derives_identical_offsets_and_discards_uncommitted_cache_tail() {
         .encode()
     };
     let history = [
-        Vec::new(),
-        Command::Create(topic.clone()).encode(),
-        append(1, &first),
-        Vec::new(),
-        append(0, &batch(3)),
-        append(1, &batch(4)),
+        (9, Vec::new()),
+        (9, Command::Create(topic.clone()).encode()),
+        (9, append(1, &first)),
+        (10, Vec::new()),
+        (10, append(0, &batch(3))),
+        (u64::MAX, append(1, &batch(4))),
     ];
     let replay = || {
         let mut p = Projection::open(dir.path(), 1, 70).unwrap();
-        for (i, cmd) in history.iter().enumerate() {
-            p.apply((i + 1) as u64, cmd).unwrap();
+        for (i, (term, cmd)) in history.iter().enumerate() {
+            p.apply((i + 1) as u64, *term, cmd).unwrap();
         }
         p
     };
@@ -57,6 +58,12 @@ fn replay_derives_identical_offsets_and_discards_uncommitted_cache_tail() {
         .map(|chunk| i64::from_be_bytes(chunk[..8].try_into().unwrap()))
         .collect();
     assert_eq!(bases, [0, 1, 2]);
+    let epochs: Vec<_> = records
+        .chunks_exact(batch(0).len())
+        .map(|chunk| i32::from_be_bytes(chunk[12..16].try_into().unwrap()))
+        .collect();
+    assert_eq!(epochs, [9, 9, i32::MAX]);
+    validate_append(&records, 0).unwrap();
     // Model a crash between appending to the segment and advancing the applied cursor.
     p.partition("events", 1)
         .unwrap()
@@ -77,7 +84,7 @@ fn replay_derives_identical_offsets_and_discards_uncommitted_cache_tail() {
 fn incomplete_or_malformed_committed_command_requires_full_replay() {
     let dir = tempdir().unwrap();
     let mut p = Projection::open(dir.path(), 1, 1024).unwrap();
-    assert!(p.apply(2, &[]).is_err());
+    assert!(p.apply(2, 1, &[]).is_err());
     assert_eq!(p.applied, 0);
     assert!(p.dirty);
     p.reset().unwrap();
@@ -90,7 +97,7 @@ fn incomplete_or_malformed_committed_command_requires_full_replay() {
     for end in 1..create.len() {
         assert!(Command::decode(&create[..end]).is_err());
     }
-    p.apply(1, &create).unwrap();
+    p.apply(1, 1, &create).unwrap();
     let mixed = [batch(1), vec![0; 5]].concat();
     assert!(validate_append(&mixed, 0).is_err());
     let append = Command::Append {
@@ -99,11 +106,11 @@ fn incomplete_or_malformed_committed_command_requires_full_replay() {
         batches: &mixed,
     }
     .encode();
-    assert!(p.apply(2, &append).is_err());
+    assert!(p.apply(2, 1, &append).is_err());
     assert!(p.dirty);
     assert_eq!(p.applied, 1);
     p.reset().unwrap();
-    p.apply(1, &create).unwrap();
+    p.apply(1, 1, &create).unwrap();
     assert_eq!(p.partition("events", 0).unwrap().end_offset(), 0);
 }
 
@@ -189,7 +196,12 @@ fn only_leader_accepts_valid_records_and_assigns_offsets_under_contention() {
     });
     offsets.sort_unstable();
     assert_eq!(offsets, [0, 1, 2, 3, 4, 5]);
-    assert_eq!(leader.fetch("events", 0, 1, 1).unwrap().0, 6);
+    let (end, records) = leader.fetch("events", 0, 1, 1).unwrap();
+    assert_eq!(end, 6);
+    assert_eq!(
+        i32::from_be_bytes(records[12..16].try_into().unwrap()),
+        leader.raft.view().term as i32
+    );
     assert_eq!(leader.end_offset("events", 0), Ok(6));
     assert_eq!(leader.offset_at("events", 0, 100), Ok((100, 0)));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -200,4 +212,52 @@ fn only_leader_accepts_valid_records_and_assigns_offsets_under_contention() {
         );
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+#[test]
+fn persistent_projection_failure_stops_the_broker() {
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    const CHILD_DIR: &str = "KAFKA_REPLICA_FAIL_STOP_TEST_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let dir = Path::new(&dir);
+        let listeners: Vec<_> = (0..3)
+            .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let members: BTreeMap<_, _> = listeners
+            .iter()
+            .enumerate()
+            .map(|(i, listener)| (i as i32, listener.local_addr().unwrap()))
+            .collect();
+        drop(listeners);
+        let raft = Raft::start(dir, 0, "fail-stop", members).unwrap();
+        let replica = Replica::open(dir, 1024, raft, 0, 2).unwrap();
+        let segments = dir.join("replica-cache-v1/segments");
+        let mut state = replica.state.lock().unwrap();
+        fs::remove_dir(&segments).unwrap();
+        fs::write(&segments, b"persistent projection failure").unwrap();
+        state.dirty = true;
+        drop(state);
+        thread::sleep(Duration::from_secs(10));
+        panic!("replica kept serving after persistent projection failure");
+    }
+
+    // Exercise process termination in a child test binary. Keep ownership of the
+    // directory in the parent so a fail-stop never leaves temporary data behind.
+    let root = tempdir().unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "replica::tests::persistent_projection_failure_stops_the_broker",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, root.path())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("3 consecutive replica recovery failures")
+    );
 }

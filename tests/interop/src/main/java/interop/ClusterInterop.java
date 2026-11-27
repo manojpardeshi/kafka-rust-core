@@ -83,6 +83,7 @@ final class ClusterInterop {
             case "cluster-failover" -> "seed";
             case "cluster-minority" -> "failover";
             case "cluster-rejoin" -> "minority";
+            case "cluster-audit" -> "rejoin";
             default -> throw new IllegalArgumentException("Unknown phase " + phase);
         };
         require(expectedPhase.equals(state.getProperty("phase")), "Expected " + expectedPhase + " checkpoint");
@@ -90,9 +91,12 @@ final class ClusterInterop {
             case "cluster-failover" -> failover(bootstrap, partition, state);
             case "cluster-minority" -> minority(bootstrap, partition, state);
             case "cluster-rejoin" -> rejoin(bootstrap, partition, state);
+            case "cluster-audit" -> audit(bootstrap, partition, state);
             default -> throw new IllegalArgumentException("Unknown phase " + phase);
         }
-        save(checkpoint, state, phase.substring("cluster-".length()), false);
+        if (!phase.equals("cluster-audit")) {
+            save(checkpoint, state, phase.substring("cluster-".length()), false);
+        }
         if (phase.equals("cluster-rejoin")) {
             System.out.println("PASS cluster failover");
         }
@@ -120,7 +124,6 @@ final class ClusterInterop {
                 end = append(producer, partition, end);
             }
         }
-        verify(bootstrap, partition, end);
         Properties state = new Properties();
         state.setProperty("topic", partition.topic());
         state.setProperty("topic.id", full.topicId());
@@ -131,8 +134,9 @@ final class ClusterInterop {
         for (var broker : cluster.brokers().entrySet()) {
             state.setProperty("broker." + broker.getKey(), broker.getValue());
         }
+        verify(bootstrap, partition, state);
         save(checkpoint, state, "seed", true);
-        System.out.printf("SEED_ACKED offsets=[0,%d) acks=all; verified keys, values and headers%n", end);
+        System.out.printf("SEED_ACKED offsets=[0,%d) epoch=%d acks=all; verified records%n", end, full.epoch());
         System.out.printf("INITIAL_LEADER id=%d controller=%d%n", full.leader(), full.controller());
     }
 
@@ -153,17 +157,18 @@ final class ClusterInterop {
         logView("FAILOVER", elected);
         String survivors = String.join(",", endpoints);
         long end = Long.parseLong(state.getProperty("end"));
-        verify(survivors, partition, end);
-        System.out.printf("FAILOVER_RECOVERED offsets=[0,%d); verified keys, values and headers%n", end);
+        verify(survivors, partition, state);
+        System.out.printf("FAILOVER_RECOVERED offsets=[0,%d) epoch=%d; verified records%n", end, oldEpoch);
         try (var producer = KafkaInterop.producer(survivors)) {
             end = append(producer, partition, end);
         }
-        verify(survivors, partition, end);
         int follower = live.stream().filter(id -> id != elected.leader()).findFirst().orElseThrow();
         state.setProperty("failover.leader", Integer.toString(elected.leader()));
+        state.setProperty("failover.epoch", Integer.toString(elected.epoch()));
         state.setProperty("remaining.follower", Integer.toString(follower));
         state.setProperty("end", Long.toString(end));
-        System.out.printf("FAILOVER_ACKED offset=%d end=%d acks=all%n", end - 1, end);
+        verify(survivors, partition, state);
+        System.out.printf("FAILOVER_ACKED offset=%d end=%d epoch=%d acks=all%n", end - 1, end, elected.epoch());
         System.out.printf("FAILOVER_LEADER id=%d remaining_follower=%d controller=%d%n",
                 elected.leader(), follower, elected.controller());
     }
@@ -223,33 +228,56 @@ final class ClusterInterop {
     }
 
     private static void rejoin(String bootstrap, TopicPartition partition, Properties state) throws Exception {
-        Map<Integer, String> brokers = brokers(state);
-        require(Set.copyOf(List.of(bootstrap.split(","))).equals(Set.copyOf(brokers.values())),
-                "Rejoin requires all original endpoints: " + brokers);
-        View restored = awaitView(List.copyOf(brokers.values()), partition.topic(),
-                view -> view.ready(brokers.keySet(), brokers.keySet())
-                        && view.topicId().equals(state.getProperty("topic.id")));
+        View restored = fullView(bootstrap, partition, state, number(state, "failover.epoch"));
         logView("REJOIN", restored);
         long end = Long.parseLong(state.getProperty("end"));
-        verify(bootstrap, partition, end);
-        System.out.printf("REJOIN_RECOVERED offsets=[0,%d); verified keys, values and headers, minority probe absent%n",
+        verify(bootstrap, partition, state);
+        System.out.printf("REJOIN_RECOVERED offsets=[0,%d); verified records and original epochs, minority probe absent%n",
                 end);
         try (var producer = KafkaInterop.producer(bootstrap)) {
             end = append(producer, partition, end);
         }
-        verify(bootstrap, partition, end);
+        state.setProperty("rejoin.epoch", Integer.toString(restored.epoch()));
         state.setProperty("end", Long.toString(end));
-        System.out.printf("REJOIN_ACKED offset=%d end=%d acks=all%n", end - 1, end);
+        verify(bootstrap, partition, state);
+        System.out.printf("REJOIN_ACKED offset=%d end=%d epoch=%d acks=all%n", end - 1, end, restored.epoch());
     }
 
-    private static void verify(String bootstrap, TopicPartition partition, long end) {
+    private static void audit(String bootstrap, TopicPartition partition, Properties state) throws Exception {
+        View restored = fullView(bootstrap, partition, state, number(state, "rejoin.epoch") + 1);
+        logView("AUDIT", restored);
+        verify(bootstrap, partition, state);
+        System.out.printf("AUDIT_RECOVERED offsets=[0,%s); verified records and original epochs%n",
+                state.getProperty("end"));
+        System.out.println("PASS cluster cold restart audit");
+    }
+
+    private static View fullView(String bootstrap, TopicPartition partition, Properties state, int minEpoch)
+            throws Exception {
+        Map<Integer, String> brokers = brokers(state);
+        require(Set.copyOf(List.of(bootstrap.split(","))).equals(Set.copyOf(brokers.values())),
+                "Expected all original broker endpoints: " + brokers);
+        return awaitView(List.copyOf(brokers.values()), partition.topic(),
+                view -> view.ready(brokers.keySet(), brokers.keySet()) && view.epoch() >= minEpoch
+                        && view.topicId().equals(state.getProperty("topic.id")));
+    }
+
+    private static void verify(String bootstrap, TopicPartition partition, Properties state) {
+        long end = Long.parseLong(state.getProperty("end"));
         try (var consumer = KafkaInterop.consumer(bootstrap, "read_committed")) {
             List<TopicPartition> partitions = List.of(partition);
             Map<TopicPartition, Long> beginning = Map.of(partition, 0L);
             Map<TopicPartition, Long> expected = Map.of(partition, end);
             consumer.assign(partitions);
             checkOffsets(consumer, partitions, beginning, expected);
-            consume(consumer, partitions, beginning, expected);
+            consume(consumer, partitions, beginning, expected, record -> {
+                long offset = record.offset();
+                String stage = offset < SEED_RECORDS ? "initial" : offset == SEED_RECORDS ? "failover" : "rejoin";
+                int epoch = number(state, stage + ".epoch");
+                require(record.leaderEpoch().orElse(-1) == epoch,
+                        "Expected record " + partition + "@" + offset + " at epoch " + epoch
+                                + ", got " + record.leaderEpoch());
+            });
         }
     }
 

@@ -101,7 +101,7 @@ impl Projection {
         })
     }
 
-    pub(super) fn apply(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn apply(&mut self, index: u64, term: u64, bytes: &[u8]) -> io::Result<()> {
         // On any error a partial append may exist on disk. A full replay from Raft
         // replaces that cache before another request can see or extend it.
         self.dirty = true;
@@ -135,7 +135,9 @@ impl Projection {
                     partition,
                     batches,
                 } => {
-                    self.partition(name, partition)?.append(batches)?;
+                    let epoch = i32::try_from(term).unwrap_or(i32::MAX);
+                    self.partition(name, partition)?
+                        .append_at_epoch(batches, epoch)?;
                 }
             }
         }
