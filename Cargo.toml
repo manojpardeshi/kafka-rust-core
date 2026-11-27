@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+rust-version = "1.99.1"
+
+[package]
+name = "kafka-rust-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "kafka-broker"
+path = "src/main.rs"
+
+[dependencies]
+bytes = "1"
+crc32c = "0.6"
+fs2 = "0.4"
+kafka-protocol = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[dev-dependencies]
+tempfile = "3"

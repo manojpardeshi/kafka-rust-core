@@ -1,0 +1,5 @@
+/target/
+/logs/
+/data/
+/acceptance-output/
+.DS_Store
