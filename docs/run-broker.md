@@ -1,6 +1,6 @@
 # Run and verify the broker
 
-Run these commands from the repository root. The diskless example uses the development build on `main`. The local-disk and three-broker modes shipped in v0.2.0.
+Run these commands from the repository root. The diskless mode is the product: it stores data in Azure Blob Storage and PostgreSQL and supports branches. Without `--diskless`, the broker runs a local-disk mode kept as a test reference. The three-broker Raft mode is archived at v0.2.0.
 
 ## Run the diskless development slice
 
@@ -14,7 +14,7 @@ export KAFKA_AZURE_CONTAINER=kafka-slice
 cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
 ```
 
-Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. The tested Java 4.4.0 producer uses `enable.idempotence=true`, `compression.type=none` and `acks=all`. Consumers can subscribe by topic or use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
+Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. Stock Java 4.4.0 and librdkafka 2.16 producers are tested with `enable.idempotence=true`, `acks=all` and every Kafka compression type. Consumers can subscribe by topic or use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
 
 Before upgrading an existing diskless catalog, stop older brokers and CLI processes that use it. The first upgraded process migrates the catalog in a PostgreSQL transaction. It adopts the last released catalog layout once and applies subsequent numbered migrations in order. An existing single-partition log becomes partition 0. Offsets, retry history and blob references are preserved. Branch and topic IDs survive the upgrade.
 
@@ -62,9 +62,9 @@ The tested configurations are `group.protocol=classic` with the Java range assig
 
 A current-head fork copies committed positions for its selected partitions, including commit metadata. It caps each position at the corresponding partition's fork end. Active members join the child separately. With a historical `--at` fork, each group starts with empty positions and the Kafka consumer's `auto.offset.reset` governs its first read. [Run the restart test](../tests/interop/README.md#branch-isolated-consumer-groups)
 
-## Run the broker
+## Run the local-disk reference mode
 
-Install Rust with rustup, clone this repository, and run:
+This mode stores partitions in local segment files and does not support branches. It serves as a durability reference for the test harness. Install Rust with rustup, clone this repository, and run:
 
 ```sh
 cargo build --release --locked
@@ -82,9 +82,11 @@ The listener uses plaintext. Each running broker needs an exclusive data directo
 
 The three-voter Raft broker and its failover harness are archived in the [v0.2.0 runbook](https://github.com/manojpardeshi/kafka-rust-core/blob/v0.2.0/docs/run-broker.md).
 
-## Client configuration
+### Client configuration for the local-disk mode
 
-Use Kafka Java client 4.4.0. Create topics explicitly with replication factor one in standalone mode. Set `enable.idempotence=false`, `compression.type=none`, and `acks=all` on producers. On consumers, use `assign` and `seek` with `enable.auto.commit=false`. The current interface supports API negotiation, topic metadata and creation, producing, fetching, and offset lookup.
+These limits apply only to the local-disk mode. The diskless mode also supports idempotent producers and consumer groups.
+
+Use Kafka Java client 4.4.0. Create topics explicitly with replication factor one. Set `enable.idempotence=false` and `acks=all` on producers. Any Kafka compression type works. On consumers, use `assign` and `seek` with `enable.auto.commit=false`. This mode supports API negotiation, topic metadata and creation, producing, fetching, and offset lookup.
 
 Each partition stores Kafka magic-2 batches in offset-named segment files. Appends are serialized per partition. A successful acknowledged write has been synced to local disk. On startup, the broker verifies checksums, rebuilds the in-memory batch index, and discards an incomplete tail of the active segment. Corruption in a sealed segment fails recovery.
 
