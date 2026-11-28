@@ -12,8 +12,9 @@ permissions:
 
 jobs:
   checks:
+    # The repository ID stays the same when manojpardeshi/kbr is renamed.
     if: >-
-      github.repository == 'manojpardeshi/kafka-rust-core' &&
+      github.repository_id == '1474632652' && github.repository_owner == 'manojpardeshi' &&
       (
         ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
          github.ref == 'refs/heads/main' && github.ref_protected) ||
