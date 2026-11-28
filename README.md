@@ -44,7 +44,7 @@ Compose starts PostgreSQL and Azurite, creates the Blob container, and builds th
 
 The demo writes 42 records, creates a writable branch, writes a different 43rd record to each listener, and checks both histories through the Kafka protocol. It then restarts both listeners, verifies both histories, deletes the branch, and checks that garbage collection removes its one exclusive object. Exit status zero means the offset and value checks passed. To remove the demo containers and their volumes, run `docker compose down -v` in this checkout.
 
-To run the broker outside Docker, download the archive for your platform. Each archive contains `kafka-broker`, `kbr`, and the MIT license. Configure PostgreSQL and Blob storage before starting the diskless broker. [Preview downloads and checksums](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Configuration guide](docs/run-broker.md)
+The preview includes native binaries for **Linux x86-64, Linux ARM64 and Apple silicon macOS**. Windows and Intel Mac users can use the Docker demo. Each archive contains `kafka-broker`, `kbr` and the MIT license. Verify the archive against the published SHA-256 digest, then configure PostgreSQL and Blob storage. [Preview downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [SHA256SUMS](https://github.com/manojpardeshi/kbr/releases/download/v0.3.0-preview/SHA256SUMS) · [Configuration guide](docs/run-broker.md)
 
 ## Fork at a point in time
 

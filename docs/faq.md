@@ -24,8 +24,8 @@ kbr's focus is a writable fork at a chosen offset boundary for each selected par
 | --- | --- |
 | WarpStream | Stateless Agents serve Kafka requests using object storage and a managed metadata service. Virtual clusters group topics and partitions. [WarpStream architecture](https://docs.warpstream.com/warpstream/overview/architecture) |
 | AutoMQ | S3Stream combines a write-ahead log with shared object storage. The log absorbs writes before the broker uploads batches to longer-term storage. [S3Stream architecture](https://docs.automq.com/automq/architecture/s3stream-shared-streaming-storage/overview) |
-| Bufstream | Buf built a Kafka-compatible platform that stored records in object storage. CoreWeave acquired it in May 2026 for its internal W&B Models and Weave platform. [Buf's announcement](https://buf.build/blog/coreweave-acquires-bufstream) · [Jepsen's Bufstream study](https://jepsen.io/analyses/bufstream-0.1.0) |
-| Tansu | This Rust broker offers several storage engines, including PostgreSQL and S3, and can write schema-backed topics as Iceberg or Delta Lake tables. [Tansu broker guide](https://docs.tansu.io/docs/cli-broker) |
+| Bufstream | On May 8, 2026, Buf announced that CoreWeave had acquired its Kafka-compatible streaming platform and added it to the internal platform behind W&B Models and Weave. [Buf’s announcement](https://buf.build/blog/coreweave-acquires-bufstream) |
+| Nisshi (formerly Tansu) | This stateless Rust broker supports PostgreSQL, SQLite and S3 storage engines. It can write schema-validated topics to Iceberg or Delta Lake tables. [Nisshi repository](https://github.com/nisshi-io/nisshi) |
 
 ## What latency, throughput and storage traffic have been measured?
 
@@ -33,7 +33,7 @@ kbr's focus is a writable fork at a chosen offset boundary for each selected par
 
 The same `v0.3.0-preview` binary, librdkafka 2.16.0 clients, and PostgreSQL 17.12 ran on a Mac mini for both tests. Azurite 3.35.0 ran on loopback. For the live run, the broker accessed a private Hot LRS Blob container in **Central US** over HTTPS. End-to-end latency for operations that accessed Azure includes that network trip. A broker deployed in Central US would have a different network path. [Tested release](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview)
 
-**Produce.** Each producer sent 64-byte values to one partition with `acks=all` and one outstanding request. The broker used its default 3 ms packing window. Each row gives the median of three five-second runs at that concurrency, including the median of the three per-run p50 and p95 values. Write latency covers the client call to `produce()` through acknowledgment in `flush()`. Both backends returned contiguous offsets and recorded one manifest transaction per packed object. [Throughput probe](../tests/interop/produce-throughput.py)
+**Single-record writes.** Each Produce request carried one batch containing one 64-byte value. Each producer waited for `acks=all` before sending its next record to the same partition. The broker used its default 3 ms packing window. Each row gives the median of three five-second runs at that concurrency, including the median of the three per-run p50 and p95 values. Write latency covers the client call to `produce()` through acknowledgment in `flush()`. Both backends returned contiguous offsets and recorded one manifest transaction per packed object. [Throughput probe](../tests/interop/produce-throughput.py)
 
 | Producers | Azure req/s | Azurite req/s | Azure p50 / p95 (ms) | Azurite p50 / p95 (ms) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -50,10 +50,26 @@ The same `v0.3.0-preview` binary, librdkafka 2.16.0 clients, and PostgreSQL 17.1
 | Separate reader, cold | 2,028.98 | 34.66 |
 | Same reader, cached repeat | 7.47 | 2.69 |
 
+#### Reproduce the comparison
+
+Use the scripts from this checkout and set `BROKER` to the absolute path of the extracted preview `kafka-broker`. Install PostgreSQL client tools and `confluent-kafka==2.16.2` in your Python environment. For each backend, use a fresh disposable database and container. The interop fixture provides both for Azurite. For Azure, set `KAFKA_AZURE_USE_EMULATOR=false`, supply the account name and key through `KAFKA_AZURE_ACCOUNT` and `KAFKA_AZURE_ACCESS_KEY`, and set `KAFKA_AZURE_ENDPOINT` to the account's HTTPS Blob endpoint. Set `KAFKA_AZURE_CONTAINER` and `KAFKA_POSTGRES_URL` for each run. [Local fixture settings](../tests/interop/README.md#diskless-crash-recovery)
+
+```sh
+for run in 1 2 3; do
+  python tests/interop/produce-throughput.py --broker "$BROKER" --seconds 5 --writers 1 4 16 32 --expect-atomic
+done
+```
+
+To time the three reads, start two fresh preview processes against the same catalog and container, on separate loopback ports. Run the probe once with the reader first and the writer second. It creates the topic, checks every batch offset and reports the actual number of packed objects. The count can vary between runs.
+
+```sh
+"$BROKER" --diskless --listen 127.0.0.1:19101   # reader, in one terminal
+"$BROKER" --diskless --listen 127.0.0.1:19102   # writer, in a second terminal
+python tests/interop/fetch-wake.py 127.0.0.1:19101 127.0.0.1:19102 --packed-only
+```
+
 ### Earlier Azurite measurements
 
-**Repository measurements.** One release-build run used PostgreSQL 17 and Azurite on one host, 64-byte records, one partition, `acks=all`, and one outstanding request per producer. At 1, 4, 16 and 32 producers, it recorded 63, 235, 946 and 2,115 acknowledged requests/s respectively over five seconds per setting. At 32 producers the median client-side write took 14.62 ms and p95 took 21.15 ms, timed from `produce()` through acknowledgment in `flush()`. [Published workload and throughput results](../tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks) · [Latency probe](../tests/interop/produce-throughput.py)
+One release-build run used PostgreSQL 17 and Azurite on one host, 64-byte records, one partition, `acks=all`, and one outstanding request per producer. At 1, 4, 16 and 32 producers, it recorded 63, 235, 946 and 2,115 acknowledged requests/s respectively over five seconds per setting. At 32 producers the median client-side write took 14.62 ms and p95 took 21.15 ms, timed from `produce()` through acknowledgment in `flush()`. [Published workload and throughput results](../tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks) · [Latency probe](../tests/interop/produce-throughput.py)
 
 In a separate repository test, a cold reader fetched 320 one-record batches from 40 packed objects in 40 GETs. The uploading broker and a repeat reader each issued zero GETs for the same records. Eight idle consumers completed 96 empty 100 ms Fetch requests with two PostgreSQL transactions counted across the run, including statistics sampling. [Read and idle measurements](../tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks)
-
-**Independent review.** In a separate evaluation, Claude reported 81, 181, 304 and 319 requests/s at 1, 4, 16 and 32 producers. With 40 idle consumers it observed 56 database transactions/s, down from 329/s in its earlier run. Its cold read used 81 GETs for 81 objects. An earlier run during garbage collection recorded a 10 ms median write and a 150 ms slowest write. Claude also timed one branch creation at 99 ms. The fork timing describes that one operation. A fork benchmark varying both partition count and bytes retained is on the [roadmap](../ROADMAP.md#launch-evidence).

@@ -185,9 +185,11 @@ def packed_reads(reader, writer):
     assert sum(counts.values()) == total and len(counts) < total // 2
     trace = os.environ.get("KAFKA_BRANCH_AZURITE_LOG")
 
-    def read_all(endpoint):
+    def read_all(endpoint, source):
         begin = os.path.getsize(trace) if trace else None
+        before = time.monotonic()
         error, start, end, records = fetch(endpoint, topic)
+        elapsed_ms = 1000 * (time.monotonic() - before)
         assert (error, start, end) == (0, 0, total)
         pos = 0
         for offset in range(total):
@@ -195,6 +197,7 @@ def packed_reads(reader, writer):
             assert base == offset and length >= 49
             pos += 12 + length
         assert pos == len(records)
+        print(f"fetch={source} fetch_ms={elapsed_ms:.2f}", flush=True)
         if trace:
             with open(trace, "rb") as log:
                 log.seek(begin)
@@ -203,7 +206,9 @@ def packed_reads(reader, writer):
             return sum(b'"GET ' in line and any(key in line for key in keys) for line in lines)
         return None
 
-    uploaded, cold, warm = read_all(writer), read_all(reader), read_all(reader)
+    uploaded = read_all(writer, "writing-broker")
+    cold = read_all(reader, "cold-reader")
+    warm = read_all(reader, "cached-reader")
     if trace:
         assert (uploaded, cold, warm) == (0, len(counts), 0), (uploaded, cold, warm, len(counts))
     print(f"PASS batches={total} packed_objects={len(counts)} after_upload_gets={uploaded} "
@@ -228,11 +233,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reader")
     parser.add_argument("writer", help="separate broker process serving the same root catalog")
+    parser.add_argument("--packed-only", action="store_true", help="run only the packed-object read benchmark")
     parser.add_argument("--reader-application", help="PostgreSQL application_name used only by the reader process")
     parser.add_argument("--kbr", help="exercise catalog retention")
     parser.add_argument("--delete-branch", nargs=3, metavar=("ENDPOINT", "TOPIC", "BRANCH"))
     args = parser.parse_args()
-    idle_and_wake(args.reader, args.writer, args.kbr, args.reader_application)
+    if not args.packed_only:
+        idle_and_wake(args.reader, args.writer, args.kbr, args.reader_application)
     packed_reads(args.reader, args.writer)
     if args.delete_branch:
         deleted_branch(*args.delete_branch, args.kbr)
