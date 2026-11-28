@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "kafka-rust-core"
-version = "0.3.0-dev.1"
+version = "0.3.0-preview"
 dependencies = [
  "bytes",
  "chrono",

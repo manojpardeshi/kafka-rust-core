@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+    environment:
+      POSTGRES_USER: kafka
+      POSTGRES_PASSWORD: kafka-test
+      POSTGRES_DB: kafka_slice
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "kafka", "-d", "kafka_slice"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.35.0
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --disableProductStyleUrl --disableTelemetry
+    tmpfs:
+      - /data
+      - /tmp
+    configs:
+      - source: blob-ready
+        target: /opt/blob-ready.cjs
+    healthcheck:
+      test: ["CMD", "node", "/opt/blob-ready.cjs"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  demo:
+    build: .
+    init: true
+    environment:
+      KAFKA_POSTGRES_URL: postgresql://kafka:kafka-test@postgres:5432/kafka_slice?sslmode=disable
+      KAFKA_AZURE_USE_EMULATOR: "true"
+      KAFKA_AZURE_ENDPOINT: http://azurite:10000/devstoreaccount1
+      KAFKA_AZURE_CONTAINER: kafka-slice
+    depends_on:
+      postgres:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+
+configs:
+  blob-ready:
+    file: ./demo/blob-ready.cjs

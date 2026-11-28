@@ -80,7 +80,7 @@ The broker listens on `127.0.0.1:9092`. For a client on another machine, set bot
 
 The listener uses plaintext. Each running broker needs an exclusive data directory. Reuse that directory on restart to recover cluster and topic IDs, record offsets, and data.
 
-The three-voter Raft broker and its failover harness are archived in the [v0.2.0 runbook](https://github.com/manojpardeshi/kafka-rust-core/blob/v0.2.0/docs/run-broker.md).
+The three-voter Raft broker and its failover harness are archived in the [v0.2.0 runbook](https://github.com/manojpardeshi/kbr/blob/v0.2.0/docs/run-broker.md).
 
 ### Client configuration for the local-disk mode
 
