@@ -46,6 +46,25 @@ The demo writes 42 records, creates a writable branch, writes a different 43rd r
 
 The preview includes native binaries for **Linux x86-64, Linux ARM64 and Apple silicon macOS**. Windows and Intel Mac users can use the Docker demo. Each archive contains `kafka-broker`, `kbr` and the MIT license. Verify the archive against the published SHA-256 digest, then configure PostgreSQL and Blob storage. [Preview downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [SHA256SUMS](https://github.com/manojpardeshi/kbr/releases/download/v0.3.0-preview/SHA256SUMS) · [Configuration guide](docs/run-broker.md)
 
+### Connect your own Kafka client
+
+To keep both listeners running, start the playground from a checkout of `main`.
+
+```sh
+docker compose -f compose.yaml -f compose.playground.yaml up --build -d --wait
+```
+
+Set your client's `bootstrap.servers` to `127.0.0.1:9092` for the parent or `127.0.0.1:19092` for the writable branch `incident-4521`. Both start with records 0–41 on partition 0 of `orders`. With kcat installed, you can write and read a distinct value at offset 42 on each fresh listener.
+
+```sh
+printf 'parent order\n' | kcat -P -b 127.0.0.1:9092 -t orders -p 0
+printf 'branch order\n' | kcat -P -b 127.0.0.1:19092 -t orders -p 0
+kcat -C -b 127.0.0.1:9092 -t orders -p 0 -o 42 -c 1
+kcat -C -b 127.0.0.1:19092 -t orders -p 0 -o 42 -c 1
+```
+
+Stop with `docker compose -f compose.yaml -f compose.playground.yaml down`. The next start reuses the playground's volumes. Add `--volumes` to the stop command to discard the playground and start over at offset 42.
+
 ## Fork at a point in time
 
 Fork several topics at one past instant. Every partition is cut at the same moment.

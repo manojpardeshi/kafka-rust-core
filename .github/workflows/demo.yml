@@ -8,6 +8,7 @@ on:
       - '.dockerignore'
       - 'Dockerfile'
       - 'compose.yaml'
+      - 'compose.playground.yaml'
       - 'demo/**'
       - 'Cargo.*'
       - 'rust-toolchain.toml'
@@ -32,3 +33,19 @@ jobs:
       - name: Remove the demo stack
         if: always()
         run: docker compose down -v
+      - name: Read and write through the host's playground listeners
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends kcat
+          playground() { docker compose -f compose.yaml -f compose.playground.yaml "$@"; }
+          playground up --build -d --wait
+          printf 'parent order\n' | kcat -P -b 127.0.0.1:9092 -t orders -p 0
+          printf 'branch order\n' | kcat -P -b 127.0.0.1:19092 -t orders -p 0
+          playground down
+          playground up -d --wait
+          read_order() { timeout 30s kcat -C -e -q -b "127.0.0.1:$1" -t orders -p 0 -o 42 -c 1 -f '%o %s'; }
+          test "$(read_order 9092)" = '42 parent order'
+          test "$(read_order 19092)" = '42 branch order'
+      - name: Remove playground containers and volumes
+        if: always()
+        run: docker compose -f compose.yaml -f compose.playground.yaml down -v
