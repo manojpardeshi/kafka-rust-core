@@ -12,6 +12,14 @@ writer=127.0.0.1:$((base+1))
 child=127.0.0.1:$((base+2))
 topic="runtime-${work##*.}"
 branch="branch-${work##*.}"
+reader_application="kbr-fetch-reader-${work##*.}"
+# Tag the reader's pooled catalog, pin and LISTEN sessions. The writer and
+# statistics observer use the original DSN. Support URI and keyword DSNs.
+case $KAFKA_POSTGRES_URL in
+  postgres://*'?'*|postgresql://*'?'*) separator='&' ;;
+  postgres://*|postgresql://*) separator='?' ;;
+  *) separator=' ' ;;
+esac
 export KBR_ADMIN_ADDR=127.0.0.1:$((base+3))
 export KBR_ADMIN_TOKEN
 KBR_ADMIN_TOKEN=$("$python" -c 'import secrets; print(secrets.token_hex(32))')
@@ -46,7 +54,8 @@ PY
 if env -u KAFKA_POSTGRES_URL KBR_ADMIN_TOKEN=00000000000000000000000000000000 "$bin/kbr" branch create "$branch" --from prod --topic "$topic" 2>"$work/denied"; then exit 1; fi
 grep -q 'authentication failed' "$work/denied"
 env -u KAFKA_POSTGRES_URL "$bin/kbr" branch create "$branch" --from prod --topic "$topic"
-start "listening on $reader" reader "$bin/kafka-broker" --diskless --listen "$reader" --branch-listener "$branch,$child,$child"
+KAFKA_POSTGRES_URL="${KAFKA_POSTGRES_URL}${separator}application_name=$reader_application" \
+  start "listening on $reader" reader "$bin/kafka-broker" --diskless --listen "$reader" --branch-listener "$branch,$child,$child"
 "$python" - "$reader" "$child" "$topic" <<'PY'
 import sys
 from confluent_kafka.admin import AdminClient
@@ -59,5 +68,5 @@ for address in [root,child]:
     groups.append(meta.cluster_id)
 assert all(groups) and groups[0] != groups[1]
 PY
-"$python" "$here/fetch-wake.py" "$reader" "$writer" --kbr "$bin/kbr" --delete-branch "$child" "$topic" "$branch"
+"$python" "$here/fetch-wake.py" "$reader" "$writer" --reader-application "$reader_application" --kbr "$bin/kbr" --delete-branch "$child" "$topic" "$branch"
 echo "PASS authenticated administration and multi-branch listeners"

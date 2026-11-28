@@ -41,4 +41,12 @@ jobs:
           java -version
           uname -sm
       - name: Run Rust and interoperability gates
+        # Each job gets its own VM. Keep listener ports below the ephemeral
+        # client range so connects between broker restarts cannot claim them.
+        env:
+          KAFKA_LOCAL_PORT: '21000'
+          KAFKA_DISKLESS_BASE_PORT: '21100'
+          KAFKA_BRANCH_BASE_PORT: '21200'
+          KAFKA_GROUP_BASE_PORT: '21300'
+          KAFKA_REVIEW_PORT: '21400'
         run: bash .github/ci/check.sh "$GITHUB_SHA"
