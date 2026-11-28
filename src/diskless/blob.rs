@@ -1,12 +1,13 @@
 #[path = "cache.rs"]
 mod cache;
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::azure::{MicrosoftAzure, MicrosoftAzureBuilder};
 use object_store::path::Path;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, RetryConfig};
 use std::env;
 use std::io;
+use std::ops::Range;
 use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use url::Url;
@@ -22,6 +23,7 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct Blob {
     store: MicrosoftAzure,
     cache: std::sync::Mutex<cache::Cache>,
+    read_concurrency: usize,
     runtime: Runtime,
     identity: String,
 }
@@ -44,6 +46,12 @@ impl Blob {
         let cache_bytes = read("KAFKA_BLOB_CACHE_BYTES")?.map_or(Ok(DEFAULT_CACHE_BYTES), |v| {
             v.parse::<usize>()
                 .map_err(|_| invalid("KAFKA_BLOB_CACHE_BYTES must be a nonnegative integer"))
+        })?;
+        let read_concurrency = read("KAFKA_BLOB_READ_CONCURRENCY")?.map_or(Ok(4), |v| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|n| (1..=16).contains(n))
+                .ok_or_else(|| invalid("KAFKA_BLOB_READ_CONCURRENCY must be 1..16"))
         })?;
         let emulator = match read("KAFKA_AZURE_USE_EMULATOR")?.as_deref() {
             None | Some("false") => false,
@@ -103,6 +111,7 @@ impl Blob {
         Ok(Self {
             store,
             cache: std::sync::Mutex::new(cache::Cache::new(cache_bytes)),
+            read_concurrency,
             runtime,
             identity: format!("azure:{account}:{endpoint}/{container}"),
         })
@@ -151,30 +160,58 @@ impl Blob {
     }
 
     pub fn range_bytes(&self, key: &str, start: u64, size: u64) -> io::Result<Bytes> {
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| invalid("invalid Blob range"))?;
+        self.runtime.block_on(self.read_range(key, start..end))
+    }
+
+    /// Perform up to the configured number of range reads at once and deliver
+    /// each result, with its caller-supplied metadata, in input order.
+    pub fn visit_ranges<'a, T>(
+        &self,
+        ranges: impl Iterator<Item = (&'a str, Range<u64>, T)>,
+        mut visit: impl FnMut(T, Bytes) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.runtime.block_on(async {
+            let reads = stream::iter(ranges.map(|(key, range, metadata)| async move {
+                self.read_range(key, range)
+                    .await
+                    .map(|data| (metadata, data))
+            }))
+            .buffered(self.read_concurrency);
+            futures_util::pin_mut!(reads);
+            while let Some((metadata, data)) = reads.try_next().await? {
+                visit(metadata, data)?;
+            }
+            Ok(())
+        })
+    }
+
+    async fn read_range(&self, key: &str, range: Range<u64>) -> io::Result<Bytes> {
+        let start = range.start;
+        let size = range
+            .end
+            .checked_sub(start)
+            .ok_or_else(|| invalid("invalid Blob range"))?;
         if let Some(data) = self.cached_range(key, start, size) {
             return Ok(data);
         }
         let path = blob_path(key)?;
-        let end = start
-            .checked_add(size)
-            .ok_or_else(|| invalid("invalid Blob range"))?;
-        self.runtime.block_on(async {
-            let data =
-                tokio::time::timeout(OPERATION_TIMEOUT, self.store.get_range(&path, start..end))
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(io::ErrorKind::TimedOut, "Azure Blob range read timed out")
-                    })?
-                    .map_err(|error| map_error(error, "Azure Blob range read failed"))?;
-            if data.len() as u64 != size {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated Blob range",
-                ));
-            }
-            self.cache.lock().unwrap().insert(key, start, data.clone());
-            Ok(data)
-        })
+        let data = tokio::time::timeout(OPERATION_TIMEOUT, self.store.get_range(&path, range))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "Azure Blob range read timed out")
+            })?
+            .map_err(|error| map_error(error, "Azure Blob range read failed"))?;
+        if data.len() as u64 != size {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated Blob range",
+            ));
+        }
+        self.cache.lock().unwrap().insert(key, start, data.clone());
+        Ok(data)
     }
 
     // Process the provider's paginated stream without buffering a container listing.
@@ -301,11 +338,25 @@ mod tests {
             }
             .map(str::to_owned))
         })?;
+        assert_eq!(blob.read_concurrency, 4);
         assert_eq!(
             blob.identity(),
             "azure:devstoreaccount1:http://localhost:29641/devstoreaccount1/kafka-blobs"
         );
         Ok(())
+    }
+
+    #[test]
+    fn invalid_read_concurrency_is_rejected() {
+        for value in ["0", "17", "-1", "four"] {
+            let result = Blob::open_with(|key| {
+                Ok((key == "KAFKA_BLOB_READ_CONCURRENCY").then(|| value.to_owned()))
+            });
+            assert_eq!(
+                result.err().unwrap().to_string(),
+                "KAFKA_BLOB_READ_CONCURRENCY must be 1..16"
+            );
+        }
     }
 
     #[test]
@@ -342,3 +393,7 @@ mod tests {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "range_read_tests.rs"]
+mod range_read_tests;

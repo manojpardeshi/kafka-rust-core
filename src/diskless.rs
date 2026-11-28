@@ -12,6 +12,7 @@ use kafka_rust_core::blob::Blob;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
 const STORAGE_ERROR: i16 = 56;
@@ -126,11 +127,19 @@ impl Diskless {
     }
 
     fn read_batches(&self, items: &[Stored]) -> Result<Vec<u8>, i16> {
-        read_batches(
-            items,
-            |key, start, size| self.blobs.cached_range(key, start, size),
-            |key, start, size| self.blobs.range_bytes(key, start, size).map_err(io_failure),
-        )
+        let ranges = batch_ranges(items, |key, start, size| {
+            self.blobs.cached_range(key, start, size).is_some()
+        })?;
+        let mut records = Vec::new();
+        self.blobs
+            .visit_ranges(
+                ranges
+                    .into_iter()
+                    .map(|range| (range.batches[0].key.as_str(), range.bytes, range.batches)),
+                |items, bytes| append_batches(&mut records, items, &bytes),
+            )
+            .map_err(io_failure)?;
+        Ok(records)
     }
 
     pub fn fetch(
@@ -186,55 +195,64 @@ impl Diskless {
     }
 }
 
+struct BatchRange<'a> {
+    batches: &'a [Stored],
+    bytes: Range<u64>,
+}
+
 // Group only physically adjacent, uncached manifest ranges. Offsets and digests
 // remain per-batch, including when one GET covers several logical Kafka offsets.
-fn read_batches(
+fn batch_ranges(
     mut items: &[Stored],
-    cached: impl Fn(&str, u64, u64) -> Option<Bytes>,
-    load: impl Fn(&str, u64, u64) -> Result<Bytes, i16>,
-) -> Result<Vec<u8>, i16> {
-    let mut records = Vec::new();
+    cached: impl Fn(&str, u64, u64) -> bool,
+) -> Result<Vec<BatchRange<'_>>, i16> {
+    let mut ranges = Vec::new();
     while let Some(first) = items.first() {
         let start = u64::try_from(first.object_offset).map_err(|_| STORAGE_ERROR)?;
         let size = u64::try_from(first.size).map_err(|_| STORAGE_ERROR)?;
+        let mut end = start.checked_add(size).ok_or(STORAGE_ERROR)?;
         let mut count = 1;
-        let data = if let Some(bytes) = cached(&first.key, start, size) {
-            bytes
-        } else {
-            let mut end = start.checked_add(size).ok_or(STORAGE_ERROR)?;
+        if !cached(&first.key, start, size) {
             for next in &items[1..] {
                 if next.key != first.key || u64::try_from(next.object_offset) != Ok(end) {
                     break;
                 }
                 let size = u64::try_from(next.size).map_err(|_| STORAGE_ERROR)?;
-                if cached(&first.key, end, size).is_some() {
+                if cached(&first.key, end, size) {
                     break;
                 }
                 end = end.checked_add(size).ok_or(STORAGE_ERROR)?;
                 count += 1;
             }
-            load(&first.key, start, end - start)?
-        };
-        let mut bytes = data.as_ref();
-        for item in &items[..count] {
-            let (batch, rest) = bytes
-                .split_at_checked(item.size as usize)
-                .ok_or(STORAGE_ERROR)?;
-            if batch.len() < 61 || Sha256::digest(batch)[..] != item.digest {
-                return Err(STORAGE_ERROR);
-            }
-            let at = records.len();
-            records.extend_from_slice(batch);
-            records[at..at + 8].copy_from_slice(&item.base.to_be_bytes());
-            records[at + 12..at + 16].copy_from_slice(&0i32.to_be_bytes());
-            bytes = rest;
         }
-        if !bytes.is_empty() {
-            return Err(STORAGE_ERROR);
-        }
+        ranges.push(BatchRange {
+            batches: &items[..count],
+            bytes: start..end,
+        });
         items = &items[count..];
     }
-    Ok(records)
+    Ok(ranges)
+}
+
+fn append_batches(records: &mut Vec<u8>, items: &[Stored], mut bytes: &[u8]) -> io::Result<()> {
+    let corrupt = || io::Error::new(io::ErrorKind::InvalidData, "invalid stored batch");
+    for item in items {
+        let (batch, rest) = bytes
+            .split_at_checked(item.size as usize)
+            .ok_or_else(corrupt)?;
+        if batch.len() < 61 || Sha256::digest(batch)[..] != item.digest {
+            return Err(corrupt());
+        }
+        let at = records.len();
+        records.extend_from_slice(batch);
+        records[at..at + 8].copy_from_slice(&item.base.to_be_bytes());
+        records[at + 12..at + 16].copy_from_slice(&0i32.to_be_bytes());
+        bytes = rest;
+    }
+    if !bytes.is_empty() {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

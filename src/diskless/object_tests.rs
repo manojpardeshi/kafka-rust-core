@@ -335,24 +335,28 @@ fn adjacent_cold_batches_share_a_get_and_validate_individual_digests() {
             size: size as i32,
         })
         .collect();
-    let reads = std::cell::RefCell::new(Vec::new());
-    let cached = |key: &str, start: u64, _| {
-        (key == "first" && start == 2 * size as u64).then(|| batch.clone())
-    };
-    let load = |key: &str, start: u64, bytes: u64| {
-        reads
-            .borrow_mut()
-            .push((key.to_owned(), start / size as u64, bytes / size as u64));
-        Ok(Bytes::from(batch.repeat(bytes as usize / size)))
-    };
-    let records = read_batches(&refs, cached, load).unwrap();
+    let cached = |key: &str, start: u64, _| key == "first" && start == 2 * size as u64;
+    let groups = batch_ranges(&refs, cached).unwrap();
+    let mut reads = Vec::new();
+    let mut records = Vec::new();
+    for group in groups {
+        let items = group.batches;
+        let range = group.bytes;
+        let key = items[0].key.as_str();
+        let offset = range.start / size as u64;
+        let count = (range.end - range.start) / size as u64;
+        if !cached(key, range.start, range.end - range.start) {
+            reads.push((key, offset, count));
+        }
+        append_batches(&mut records, items, &batch.repeat(count as usize)).unwrap();
+    }
     assert_eq!(
-        &*reads.borrow(),
-        &[
-            ("first".into(), 0, 2),
-            ("first".into(), 3, 1),
-            ("first".into(), 5, 1),
-            ("second".into(), 0, 1)
+        reads,
+        [
+            ("first", 0, 2),
+            ("first", 3, 1),
+            ("first", 5, 1),
+            ("second", 0, 1)
         ]
     );
     for (i, bytes) in records.chunks_exact(size).enumerate() {
@@ -361,5 +365,10 @@ fn adjacent_cold_batches_share_a_get_and_validate_individual_digests() {
     }
     let mut bad = refs;
     bad[1].digest[0] ^= 1;
-    assert_eq!(read_batches(&bad, cached, load), Err(STORAGE_ERROR));
+    assert_eq!(
+        append_batches(&mut Vec::new(), &bad[..2], &batch.repeat(2))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
 }
