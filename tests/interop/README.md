@@ -2,7 +2,9 @@
 
 The harness uses the stock `org.apache.kafka:kafka-clients:4.4.0` Java client and requires JDK 21 and Maven. The standalone rollover test creates a fresh topic through `Admin.createTopics` with two partitions and a replication factor of one. Its producer uses `acks=all`, `compression.type=none`, and `enable.idempotence=false`. The consumer explicitly assigns both partitions and seeks to known offsets without a consumer group or offset commits.
 
-## Run the CI checks on an isolated Linux guest
+## Run the CI checks
+
+Routine CI runs on GitHub’s standard `ubuntu-24.04-arm` runner with Java 21 and PostgreSQL 17. To reproduce it on an isolated Linux guest, use the same harness.
 
 The [CI harness](../../.github/ci/check.sh) runs the Rust and interoperability checks in sequence. The guest needs Git, a C build toolchain, Rustup, JDK 21, Maven, PostgreSQL 17 with its client tools, Node.js 22 with npm, and Python 3 with venv support. Run as an unprivileged user from a clean checkout.
 
