@@ -1,8 +1,8 @@
-name: Rust CI (self-hosted)
+name: Rust CI (Ubuntu ARM64)
 
 on:
   push:
-    branches: [main, ci/headless-runner]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,7 +12,6 @@ permissions:
 
 jobs:
   checks:
-    # The repository ID stays the same when manojpardeshi/kbr is renamed.
     if: >-
       github.repository_id == '1474632652' && github.repository_owner == 'manojpardeshi' &&
       (
@@ -21,26 +20,25 @@ jobs:
         (github.event_name == 'pull_request' &&
          github.event.pull_request.head.repo.full_name == github.repository &&
          contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
-                  github.event.pull_request.author_association)) ||
-        (github.event_name == 'push' && github.ref == 'refs/heads/ci/headless-runner' &&
-         vars.HEADLESS_CI_BOOTSTRAP_SHA == 'eb59f482993e8f5d1b0ee1a7203a43ac4e5bbf96')
+                  github.event.pull_request.author_association))
       )
-    runs-on: [self-hosted, linux, ARM64, kafka-m2-ci]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
-    env:
-      SOURCE_SHA: ${{ (github.ref == 'refs/heads/ci/headless-runner' && vars.HEADLESS_CI_BOOTSTRAP_SHA) || github.sha }}
     steps:
-      - name: Check out CI harness
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-          path: ci-harness
-      - name: Check out the exact source revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Select Java 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          ref: ${{ env.SOURCE_SHA }}
-          persist-credentials: false
-          path: source-under-test
+          distribution: temurin
+          java-version: '21'
+      - name: Install PostgreSQL 17 and verify the environment
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install --no-install-recommends -y postgresql-17
+          /usr/lib/postgresql/17/bin/postgres --version
+          java -version
+          uname -sm
       - name: Run Rust and interoperability gates
-        working-directory: source-under-test
-        run: bash ../ci-harness/.github/ci/check.sh "$SOURCE_SHA"
+        run: bash .github/ci/check.sh "$GITHUB_SHA"
