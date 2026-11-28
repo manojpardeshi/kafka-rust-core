@@ -1,0 +1,45 @@
+name: Rust CI (self-hosted)
+
+on:
+  push:
+    branches: [main, ci/headless-runner]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: >-
+      github.repository == 'manojpardeshi/kafka-rust-core' &&
+      (
+        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+         github.ref == 'refs/heads/main' && github.ref_protected) ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository &&
+         contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'),
+                  github.event.pull_request.author_association)) ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/ci/headless-runner' &&
+         vars.HEADLESS_CI_BOOTSTRAP_SHA == 'eb59f482993e8f5d1b0ee1a7203a43ac4e5bbf96')
+      )
+    runs-on: [self-hosted, linux, ARM64, kafka-m2-ci]
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ (github.ref == 'refs/heads/ci/headless-runner' && vars.HEADLESS_CI_BOOTSTRAP_SHA) || github.sha }}
+    steps:
+      - name: Check out CI harness
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          path: ci-harness
+      - name: Check out the exact source revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+          path: source-under-test
+      - name: Run Rust and interoperability gates
+        working-directory: source-under-test
+        run: bash ../ci-harness/.github/ci/check.sh "$SOURCE_SHA"
