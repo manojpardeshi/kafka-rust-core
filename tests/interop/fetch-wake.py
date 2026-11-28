@@ -61,34 +61,62 @@ def transactions():
     return int(query("SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname=current_database()"))
 
 
+def reader_activity(application):
+    # Each snapshot uses a fresh observer transaction. Any statement on an
+    # existing reader backend changes its query_start/state_change even if the
+    # backend has returned to idle by the time we sample it.
+    rows = query("""SELECT pid, backend_start, query_start, state_change, state,
+                        CASE WHEN query = 'LISTEN kbr_' || replace(c.cluster_id::text, '-', '')
+                             THEN 'root-listener'
+                             WHEN query LIKE 'LISTEN %' THEN 'other-listener'
+                             ELSE 'sql' END
+                   FROM pg_stat_activity CROSS JOIN kafka_diskless.cluster c
+                   WHERE c.singleton AND datname = current_database()
+                     AND application_name = :'application' AND backend_type = 'client backend'
+                   ORDER BY pid""", application=application)
+    sessions = {pid: fields for pid, *fields in (row.split("|") for row in rows.splitlines())}
+    kinds = {fields[-1] for fields in sessions.values()}
+    assert {"root-listener", "sql"} <= kinds, f"missing tagged reader listener or data sessions: {kinds}"
+    assert all(fields[-2] == "idle" for fields in sessions.values()), f"reader backend still active: {sessions}"
+    return sessions
+
+
 def create_topic(endpoint, topic):
     admin = AdminClient({"bootstrap.servers": endpoint})
     admin.create_topics([NewTopic(topic, 1, 1)])[topic].result(10)
 
 
-def idle_and_wake(reader, writer, kbr):
+def idle_and_wake(reader, writer, kbr, reader_application):
     topic = "wake-" + uuid.uuid4().hex
     create_topic(reader, topic)
     producer = Producer({"bootstrap.servers": writer, "compression.type": "none"})
     producer.list_topics(topic, timeout=5)
     assert fetch(reader, topic) == (0, 0, 0, b"")
 
-    # Count transactions across completed requests, including their timeouts and
-    # the next request's initial head lookup. Waiting inside one request misses both.
+    # Exercise both ends of each request, including its timeout and the next
+    # request's initial lookup.
     def short_polls():
         for _ in range(12):
             start = time.monotonic()
             assert fetch(reader, topic, 100) == (0, 0, 0, b"")
             assert time.monotonic() - start >= .09
 
-    time.sleep(1.1)  # PostgreSQL stats from setup
+    time.sleep(1.1)  # let database-wide counters from setup reach PostgreSQL
+    assert fetch(reader, topic) == (0, 0, 0, b"")
     before = transactions()
+    sessions = reader_activity(reader_application) if reader_application else None
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         for f in [pool.submit(short_polls) for _ in range(8)]:
             f.result()
+    if sessions is not None:
+        after = reader_activity(reader_application)
+        changed = {pid for pid in sessions.keys() | after.keys() if sessions.get(pid) != after.get(pid)}
+        assert not changed, f"reader database activity during 96 idle Fetch requests on backends {sorted(changed)}"
     time.sleep(1.1)
-    idle = transactions() - before
-    assert idle <= 12, f"96 completed idle Fetch requests caused {idle} transactions"
+    database_transactions = transactions() - before
+    if sessions is None:
+        # External brokers without a session tag need a quiet, dedicated database.
+        assert database_transactions <= 12, f"96 completed idle Fetch requests observed {database_transactions} transactions"
 
     def publish_and_check(offset, workers, reconnect):
         barrier = threading.Barrier(workers + 1)
@@ -124,7 +152,9 @@ def idle_and_wake(reader, writer, kbr):
         while fetch(reader, topic, offset=2) != (0, 2, 2, b""):
             assert time.monotonic() < deadline, "retention did not update the cached start offset"
         assert fetch(reader, topic)[0] == 1
-    print(f"PASS completed_idle_fetches=96 idle_transactions={idle} waiters=40 "
+    measured = (f"reader_sessions_unchanged={len(sessions)} database_wide_transactions={database_transactions}"
+                if sessions is not None else f"idle_transactions={database_transactions}")
+    print(f"PASS completed_idle_fetches=96 {measured} waiters=40 "
           f"cross_broker_wake_seconds={elapsed:.3f} relisten_wake_seconds={recovered:.3f}", flush=True)
 
 
@@ -198,10 +228,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reader")
     parser.add_argument("writer", help="separate broker process serving the same root catalog")
+    parser.add_argument("--reader-application", help="PostgreSQL application_name used only by the reader process")
     parser.add_argument("--kbr", help="exercise catalog retention")
     parser.add_argument("--delete-branch", nargs=3, metavar=("ENDPOINT", "TOPIC", "BRANCH"))
     args = parser.parse_args()
-    idle_and_wake(args.reader, args.writer, args.kbr)
+    idle_and_wake(args.reader, args.writer, args.kbr, args.reader_application)
     packed_reads(args.reader, args.writer)
     if args.delete_branch:
         deleted_branch(*args.delete_branch, args.kbr)
