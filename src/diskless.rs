@@ -125,20 +125,12 @@ impl Diskless {
         Ok(packing::Packer::job(name, partition, batch, data))
     }
 
-    fn read(&self, item: &Stored) -> Result<Vec<u8>, i16> {
-        let mut data = self
-            .blobs
-            .get_range(&item.key, item.object_offset as u64, item.size as u64)
-            .map_err(io_failure)?;
-        if data.len() != item.size as usize
-            || data.len() < 61
-            || Sha256::digest(&data)[..] != item.digest
-        {
-            return Err(STORAGE_ERROR);
-        }
-        data[..8].copy_from_slice(&item.base.to_be_bytes());
-        data[12..16].copy_from_slice(&0i32.to_be_bytes());
-        Ok(data)
+    fn read_batches(&self, items: &[Stored]) -> Result<Vec<u8>, i16> {
+        read_batches(
+            items,
+            |key, start, size| self.blobs.cached_range(key, start, size),
+            |key, start, size| self.blobs.range_bytes(key, start, size).map_err(io_failure),
+        )
     }
 
     pub fn fetch(
@@ -150,10 +142,7 @@ impl Diskless {
     ) -> Result<(i64, i64, Vec<u8>), i16> {
         let _reader = self.readers.pin().map_err(io_failure)?;
         let (start, end, refs) = self.db.visible_refs(name, p, offset, max_bytes)?;
-        let mut records = Vec::new();
-        for item in refs {
-            records.extend(self.read(&item)?);
-        }
+        let records = self.read_batches(&refs)?;
         Ok((start, end, records))
     }
 
@@ -167,7 +156,7 @@ impl Diskless {
         let mut from = 0;
         while let Some(candidate) = self.db.timestamp_candidate(name, p, from, end, timestamp)? {
             let base = candidate.stored.base;
-            let bytes = self.read(&candidate.stored)?;
+            let bytes = self.read_batches(std::slice::from_ref(&candidate.stored))?;
             let mut found = None;
             let summary = batch::validate(&bytes, |delta, ts| {
                 if ts >= timestamp && found.is_none() {
@@ -195,6 +184,57 @@ impl Diskless {
         }
         Ok((-1, -1))
     }
+}
+
+// Group only physically adjacent, uncached manifest ranges. Offsets and digests
+// remain per-batch, including when one GET covers several logical Kafka offsets.
+fn read_batches(
+    mut items: &[Stored],
+    cached: impl Fn(&str, u64, u64) -> Option<Bytes>,
+    load: impl Fn(&str, u64, u64) -> Result<Bytes, i16>,
+) -> Result<Vec<u8>, i16> {
+    let mut records = Vec::new();
+    while let Some(first) = items.first() {
+        let start = u64::try_from(first.object_offset).map_err(|_| STORAGE_ERROR)?;
+        let size = u64::try_from(first.size).map_err(|_| STORAGE_ERROR)?;
+        let mut count = 1;
+        let data = if let Some(bytes) = cached(&first.key, start, size) {
+            bytes
+        } else {
+            let mut end = start.checked_add(size).ok_or(STORAGE_ERROR)?;
+            for next in &items[1..] {
+                if next.key != first.key || u64::try_from(next.object_offset) != Ok(end) {
+                    break;
+                }
+                let size = u64::try_from(next.size).map_err(|_| STORAGE_ERROR)?;
+                if cached(&first.key, end, size).is_some() {
+                    break;
+                }
+                end = end.checked_add(size).ok_or(STORAGE_ERROR)?;
+                count += 1;
+            }
+            load(&first.key, start, end - start)?
+        };
+        let mut bytes = data.as_ref();
+        for item in &items[..count] {
+            let (batch, rest) = bytes
+                .split_at_checked(item.size as usize)
+                .ok_or(STORAGE_ERROR)?;
+            if batch.len() < 61 || Sha256::digest(batch)[..] != item.digest {
+                return Err(STORAGE_ERROR);
+            }
+            let at = records.len();
+            records.extend_from_slice(batch);
+            records[at..at + 8].copy_from_slice(&item.base.to_be_bytes());
+            records[at + 12..at + 16].copy_from_slice(&0i32.to_be_bytes());
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            return Err(STORAGE_ERROR);
+        }
+        items = &items[count..];
+    }
+    Ok(records)
 }
 
 #[cfg(test)]

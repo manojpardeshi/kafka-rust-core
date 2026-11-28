@@ -125,7 +125,7 @@ The Raft broker, failover harness and commands are preserved in the [v0.2.0 inte
 
 The Kafka 4.4.0 Java client creates a one-partition topic on the root and seeds offsets 0–41 with idempotence enabled. After the fork, a separate client connects to the child using the same topic name and verifies every inherited key, value, and ordered header. Each endpoint advertises only its own address and reports distinct cluster and topic IDs. Separate idempotent producers append to each endpoint. The root appends at offset 42 while the child's end remains 42. The child then appends its own record at 42. Both report beginning 0 and end 43, with their own key, value, and headers at offset 42. After both broker processes receive SIGKILL and restart, fresh clients read all 43 records from each endpoint and verify the saved IDs.
 
-After provisioning the disposable Compose services and exporting the PostgreSQL and Blob settings described under [diskless crash recovery](#diskless-crash-recovery), run `tests/interop/writable-branch.sh`. The script checks that Azurite logged both uploads and reads during seeding, then compares the access log before and after `kbr branch create`. For a separate Azurite process, set `KAFKA_BRANCH_AZURITE_LOG` to its access log. Keep the store quiet during the measurement.
+After provisioning the disposable Compose services and exporting the PostgreSQL and Blob settings described under [diskless crash recovery](#diskless-crash-recovery), run `tests/interop/writable-branch.sh`. The script checks that Azurite logged payload uploads during seeding, then compares the access log before and after `kbr branch create`. For a separate Azurite process, set `KAFKA_BRANCH_AZURITE_LOG` to its access log. Keep the store quiet during the measurement.
 
 To run the client phases against externally managed brokers, follow the example below. Use a fresh topic and checkpoint path. The root and child endpoints must match the addresses advertised to the client.
 
@@ -301,7 +301,7 @@ cargo test --locked --all-features object_tests -- --ignored
 
 On the headless Apple M2 Pro with Rust 1.97.0, six librdkafka 2.16.0 producers wrote 300 one-record batches across six partitions with the default 3 ms pack linger. The Azure trace recorded **77 PUTs**, one per committed object. **50 objects** contained batches from multiple partitions. The consumer verified all **300** values, partition numbers and offsets. A single producer issuing writes without overlap produced 300 objects in a separate run.
 
-The crash test uses a 250 ms linger to place two producers' pending batches in one packed object before SIGKILL. A kill after upload left zero published ranges, and GC removed the object. A kill after the first commit left one published range, and GC preserved the entire object. After restart both producers received retry offset 1 on their own partitions, and a consumer read both original records and both retried records.
+The crash test uses a 250 ms linger to place two producers' pending batches in one packed object before SIGKILL. A kill after upload left zero published ranges, and GC removed the object. A kill after the manifest commit left both ranges visible, and GC preserved the object. After restart both producers received retry offset 1 on their own partitions, and a consumer read both original records and both retried records.
 
 The Rust provider tests cover a collector waiting on an in-flight PUT, loss of the upload lock's PostgreSQL session, an Azure PUT arriving after the deletion tombstone, cleanup resumption, retained producer receipts, and the last sibling reference keeping a shared object readable. A deleted branch's old listener remains fenced when the operator recreates its name.
 
@@ -337,7 +337,7 @@ On the headless M2 Pro, confluent-kafka 2.16.2 with librdkafka 2.16.0 passed all
 | Diskless | LeaveGroup | 0–5 | 1 |
 | Diskless | OffsetCommit | 2–9 | 9 |
 | Diskless | OffsetFetch | 2–9 | 9 |
-| Diskless | ConsumerGroupHeartbeat | 0 | |
+| Diskless | ConsumerGroupHeartbeat | 0–1 | 1 (modern group) |
 
 For Fetch v7–10 the broker answers full requests and returns session ID zero. Librdkafka checks for Fetch v10 and Produce v7 or higher before sending Zstandard batches. [Kafka KIP-227](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/74687799/KIP-227%2BIntroduce%2BIncremental%2BFetchRequests%2Bto%2BIncrease%2BPartition%2BScalability), [librdkafka feature negotiation](https://github.com/confluentinc/librdkafka/blob/v2.16.0/src/rdkafka_feature.c#L207-L215)
 
@@ -348,3 +348,26 @@ OffsetCommit v2–4 accepts the default retention setting (`-1`). A per-commit e
 Run `tests/interop/runtime-review.sh` with a disposable PostgreSQL database and Blob container, prebuilt release binaries, and `KAFKA_TEST_PYTHON` pointing to a Python environment with confluent-kafka. Set `KAFKA_BRANCH_AZURITE_LOG` to the emulator access log to count repeated reads.
 
 The test issues 40 concurrent ten-second Fetch requests for an empty partition. In a native run, PostgreSQL recorded two transactions in a 1.5-second idle sampling window, including the statistics queries. A producer connected to a second process published one record. All 40 readers received it within 90 ms of the send. Ten subsequent reads of that record issued zero Blob GETs. The same fixture verifies that a single process advertises separate root and child Kafka endpoints and that a token-authenticated CLI can create and delete the branch without database credentials.
+
+## Repeat the produce throughput and lifecycle checks
+
+Run these against disposable PostgreSQL and Blob services with release binaries and the Python client environment above.
+
+```sh
+python tests/interop/produce-throughput.py --broker target/release/kafka-broker --expect-atomic
+python tests/interop/librdkafka-groups.py --broker target/release/kafka-broker
+python tests/interop/retention-policy.py --bin-dir target/release
+```
+
+The throughput probe sends 64-byte records to one partition, with `acks=all`, one outstanding request per producer, and the default 3 ms broker linger. It checks every returned offset and counts distinct PostgreSQL insertion transactions and Blob keys in the committed manifests. The group probe checks librdkafka KIP-848 joins, reassignment, offset metadata and restart. The retention probe runs a policy worker, reads the preserved fork and checks collection after deleting the fork.
+
+In a five-second run per concurrency level on the same native host, PostgreSQL 17 and Azurite, the published baseline and revised release builds produced the following rates. The 32-producer baseline put 5,024 batches in 157 objects using 5,024 manifest transactions. The revised build put 10,588 batches in 373 objects using 373 manifest transactions. These are emulator measurements.
+
+| Concurrent producers | Baseline requests/s | Revised requests/s |
+| ---: | ---: | ---: |
+| 1 | 58 | 63 |
+| 4 | 210 | 235 |
+| 16 | 689 | 946 |
+| 32 | 996 | 2,115 |
+
+A separate reader fetched 320 one-record batches from 40 objects with 40 cold GETs. Reading on the writer immediately after upload and repeating the read on the warmed reader each took zero GETs. With eight consumers issuing 96 completed 100 ms empty Fetch requests, the PostgreSQL transaction count fell from 782 to two, including statistics sampling. The short-lived head cache can briefly return the previous empty end on a different broker while its commit notification is in flight. Cross-process writes, retention, branch deletion and reconnecting the notification listener are exercised by the fixture.

@@ -1,4 +1,4 @@
-"""Verify that 40 Fetch long polls wake on a different broker's commit without SQL polling."""
+"""Measure idle Fetch requests, LISTEN recovery and packed object reads on two brokers."""
 import argparse
 import concurrent.futures
 import os
@@ -23,13 +23,13 @@ def exact(sock, size):
     return data
 
 
-def fetch(endpoint, topic, sent, timeout_ms):
-    # Kafka Fetch v4, one topic/partition, offset zero, at least one byte.
+def fetch(endpoint, topic, timeout_ms=0, offset=0, sent=None):
+    # Kafka Fetch v5 includes the log start offset, even in an empty response.
     name = topic.encode()
-    request = (struct.pack(">hhih", 1, 4, 179, 0)
-               + struct.pack(">iiiibi", -1, timeout_ms, 1, 65536, 0, 1)
+    request = (struct.pack(">hhih", 1, 5, 179, 0)
+               + struct.pack(">iiiibi", -1, timeout_ms, 1, 2**20, 0, 1)
                + struct.pack(">h", len(name)) + name
-               + struct.pack(">iiqi", 1, 0, 0, 65536))
+               + struct.pack(">iiqqi", 1, 0, offset, -1, 2**20))
     host, port = endpoint.rsplit(":", 1)
     with socket.create_connection((host, int(port)), timeout=15) as sock:
         sock.sendall(struct.pack(">i", len(request)) + request)
@@ -39,59 +39,169 @@ def fetch(endpoint, topic, sent, timeout_ms):
         data = exact(sock, length)
     assert struct.unpack_from(">i", data)[0] == 179
     pos = 14 + len(name)
-    count, part, error, high, stable, aborted = struct.unpack_from(">iihqqi", data, pos)
-    assert (count, part, error, high, stable) == (1, 0, 0, 1, 1)
-    pos += struct.calcsize(">iihqqi") + max(0, aborted) * 16
+    count, part, error, high, stable, start, aborted = struct.unpack_from(">iihqqqi", data, pos)
+    assert (count, part) == (1, 0)
+    pos += struct.calcsize(">iihqqqi") + max(0, aborted) * 16
     size, = struct.unpack_from(">i", data, pos)
-    assert size > 61 and b"wake-up-marker" in data[pos + 4:]
+    records = data[pos + 4:]
+    assert len(records) == max(0, size)
+    if not error:
+        assert stable == high
+    return error, start, high, records
+
+
+def query(sql, **params):
+    args = ["psql", "-XAtq", "-d", os.environ["KAFKA_POSTGRES_URL"], "-v", "ON_ERROR_STOP=1"]
+    for key, value in params.items():
+        args.extend(["-v", f"{key}={value}"])
+    return subprocess.check_output(args, input=sql, text=True).strip()
 
 
 def transactions():
-    sql = "SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname=current_database()"
-    return int(subprocess.check_output(["psql", "-XAtq", os.environ["KAFKA_POSTGRES_URL"], "-c", sql]))
+    return int(query("SELECT xact_commit + xact_rollback FROM pg_stat_database WHERE datname=current_database()"))
 
 
-def run(reader, writer):
-    topic = "wake-" + uuid.uuid4().hex
-    admin = AdminClient({"bootstrap.servers": reader})
+def create_topic(endpoint, topic):
+    admin = AdminClient({"bootstrap.servers": endpoint})
     admin.create_topics([NewTopic(topic, 1, 1)])[topic].result(10)
+
+
+def idle_and_wake(reader, writer, kbr):
+    topic = "wake-" + uuid.uuid4().hex
+    create_topic(reader, topic)
     producer = Producer({"bootstrap.servers": writer, "compression.type": "none"})
     producer.list_topics(topic, timeout=5)
-    workers = 40
-    barrier = threading.Barrier(workers + 1)
-    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-        pending = [pool.submit(fetch, reader, topic, barrier, 10000) for _ in range(workers)]
-        barrier.wait(8)
-        time.sleep(1.5)  # let PostgreSQL flush statistics from the initial reads
-        before = transactions()
-        time.sleep(1.5)
-        idle = transactions() - before
-        assert idle <= 12, f"idle long polls caused {idle} database transactions in 1.5 seconds"
-        assert not any(f.done() for f in pending)
+    assert fetch(reader, topic) == (0, 0, 0, b"")
+
+    # Count transactions across completed requests, including their timeouts and
+    # the next request's initial head lookup. Waiting inside one request misses both.
+    def short_polls():
+        for _ in range(12):
+            start = time.monotonic()
+            assert fetch(reader, topic, 100) == (0, 0, 0, b"")
+            assert time.monotonic() - start >= .09
+
+    time.sleep(1.1)  # PostgreSQL stats from setup
+    before = transactions()
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        for f in [pool.submit(short_polls) for _ in range(8)]:
+            f.result()
+    time.sleep(1.1)
+    idle = transactions() - before
+    assert idle <= 12, f"96 completed idle Fetch requests caused {idle} transactions"
+
+    def publish_and_check(offset, workers, reconnect):
+        barrier = threading.Barrier(workers + 1)
+        with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            pending = [pool.submit(fetch, reader, topic, 10000, offset, barrier) for _ in range(workers)]
+            barrier.wait(8)
+            time.sleep(.25)
+            assert not any(f.done() for f in pending)
+            if reconnect:
+                killed = query("""SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                    WHERE datname=current_database() AND query = 'LISTEN kbr_' ||
+                        (SELECT replace(cluster_id::text,'-','') FROM kafka_diskless.cluster WHERE singleton)""")
+                assert killed.splitlines().count("t") >= 2, killed
+            start = time.monotonic()
+            errors = []
+            producer.produce(topic, value=b"wake-up-marker", partition=0,
+                             on_delivery=lambda err, _: errors.append(err))
+            assert producer.flush(5) == 0 and errors == [None]
+            for f in pending:
+                err, _, end, data = f.result(timeout=3)
+                assert err == 0 and end == offset + 1 and b"wake-up-marker" in data
+            elapsed = time.monotonic() - start
+            assert elapsed < 4, "Fetch waited for the 10-second request timeout"
+            return elapsed
+
+    elapsed = publish_and_check(0, 40, False)
+    recovered = publish_and_check(1, 4, True)
+    if kbr:
+        assert fetch(reader, topic, offset=2) == (0, 0, 2, b"")
+        subprocess.run([kbr, "retention", "prod", "--topic", topic, "--partition", "0", "--before", "2"],
+                       check=True)
+        deadline = time.monotonic() + 2
+        while fetch(reader, topic, offset=2) != (0, 2, 2, b""):
+            assert time.monotonic() < deadline, "retention did not update the cached start offset"
+        assert fetch(reader, topic)[0] == 1
+    print(f"PASS completed_idle_fetches=96 idle_transactions={idle} waiters=40 "
+          f"cross_broker_wake_seconds={elapsed:.3f} relisten_wake_seconds={recovered:.3f}", flush=True)
+
+
+def packed_reads(reader, writer):
+    topic = "read-pack-" + uuid.uuid4().hex
+    create_topic(writer, topic)
+    workers, per_worker = 8, 40
+    barrier = threading.Barrier(workers)
+
+    def write(producer_id):
+        producer = Producer({"bootstrap.servers": writer, "batch.num.messages": 1,
+                             "enable.idempotence": True, "compression.type": "none", "linger.ms": 0})
+        producer.list_topics(topic, timeout=8)
+        barrier.wait(10)
         errors = []
-        start = time.monotonic()
-        producer.produce(topic, value=b"wake-up-marker", partition=0,
-                         on_delivery=lambda err, _: errors.append(err))
-        assert producer.flush(5) == 0 and errors == [None]
-        for f in pending:
-            f.result(timeout=3)
-        elapsed = time.monotonic() - start
-        assert elapsed < 4, "fetchers waited for the 10-second request timeout"
+        for n in range(per_worker):
+            producer.produce(topic, partition=0, value=f"batch-{producer_id}-{n}".encode(),
+                             on_delivery=lambda err, _: errors.append(err))
+        assert producer.flush(30) == 0 and errors == [None] * per_worker
+
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        list(pool.map(write, range(workers)))
+    objects = query("""SELECT b.object_key, count(*) FROM kafka_diskless.batches b
+        JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id JOIN kafka_diskless.topics t ON p.topic_id=t.id
+        WHERE t.name=:'topic' GROUP BY b.object_key""", topic=topic)
+    counts = {line.split("|")[0]: int(line.split("|")[1]) for line in objects.splitlines()}
+    total = workers * per_worker
+    assert sum(counts.values()) == total and len(counts) < total // 2
     trace = os.environ.get("KAFKA_BRANCH_AZURITE_LOG")
+
+    def read_all(endpoint):
+        begin = os.path.getsize(trace) if trace else None
+        error, start, end, records = fetch(endpoint, topic)
+        assert (error, start, end) == (0, 0, total)
+        pos = 0
+        for offset in range(total):
+            base, length = struct.unpack_from(">qi", records, pos)
+            assert base == offset and length >= 49
+            pos += 12 + length
+        assert pos == len(records)
+        if trace:
+            with open(trace, "rb") as log:
+                log.seek(begin)
+                lines = log.read().splitlines()
+            keys = [key.encode() for key in counts]
+            return sum(b'"GET ' in line and any(key in line for key in keys) for line in lines)
+        return None
+
+    uploaded, cold, warm = read_all(writer), read_all(reader), read_all(reader)
     if trace:
-        initial = os.path.getsize(trace)
-        for _ in range(10):
-            fetch(reader, topic, None, 1000)
-        with open(trace, "rb") as log:
-            log.seek(initial)
-            assert b'"GET ' not in log.read(), "repeated reads missed the batch cache"
-    print(f"PASS waiters={workers} idle_transactions={idle} window_seconds=1.5 "
-          f"cross_broker_wake_seconds={elapsed:.3f} cache_reads={10 if trace else 0}")
+        assert (uploaded, cold, warm) == (0, len(counts), 0), (uploaded, cold, warm, len(counts))
+    print(f"PASS batches={total} packed_objects={len(counts)} after_upload_gets={uploaded} "
+          f"cold_reader_gets={cold} repeat_reader_gets={warm}", flush=True)
+
+
+def deleted_branch(child, topic, branch, kbr):
+    assert fetch(child, topic) == (0, 0, 0, b"")
+    barrier = threading.Barrier(2)
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        blocked = pool.submit(fetch, child, topic, 10000, 0, barrier)
+        barrier.wait(8)
+        time.sleep(.25)
+        assert not blocked.done()
+        subprocess.run([kbr, "branch", "delete", branch], check=True)
+        assert blocked.result(timeout=2)[0] != 0
+    assert fetch(child, topic)[0] != 0
+    print("PASS deleted_branch_woke_cached_fetch", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reader")
     parser.add_argument("writer", help="separate broker process serving the same root catalog")
+    parser.add_argument("--kbr", help="exercise catalog retention")
+    parser.add_argument("--delete-branch", nargs=3, metavar=("ENDPOINT", "TOPIC", "BRANCH"))
     args = parser.parse_args()
-    run(args.reader, args.writer)
+    idle_and_wake(args.reader, args.writer, args.kbr)
+    packed_reads(args.reader, args.writer)
+    if args.delete_branch:
+        deleted_branch(*args.delete_branch, args.kbr)

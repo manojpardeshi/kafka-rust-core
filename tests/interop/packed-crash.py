@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kill the crash-test broker while a shared object is partly or wholly unpublished."""
+"""Kill the crash-test broker on either side of a shared object’s atomic publication."""
 import argparse
 import os
 from pathlib import Path
@@ -56,7 +56,7 @@ def scenario(binary, kbr, endpoint, work, boundary):
         assert f"DISKLESS_UPLOADED object={key} batches=2 " in trace, trace
         broker.kill()
         assert broker.wait(5) == -9
-        expected = 0 if boundary == "after-upload" else 1
+        expected = 0 if boundary == "after-upload" else 2
         count = int(query("SELECT count(*) FROM kafka_diskless.batches WHERE object_key=:'key'", key=key))
         assert count == expected, (boundary, count)
 

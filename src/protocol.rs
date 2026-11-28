@@ -52,7 +52,7 @@ const DISKLESS_APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::OffsetCommit, 2, 9),
     (ApiKey::OffsetFetch, 2, 9),
     (ApiKey::InitProducerId, 0, 2),
-    (ApiKey::ConsumerGroupHeartbeat, 0, 0),
+    (ApiKey::ConsumerGroupHeartbeat, 0, 1),
 ];
 
 pub fn serve(mut stream: TcpStream, broker: &Broker) -> io::Result<()> {
@@ -212,7 +212,7 @@ fn handle_frame(mut frame: Bytes, broker: &Broker) -> io::Result<Option<BytesMut
             api,
             version,
             correlation_id,
-            &modern::heartbeat(decode_body(&mut frame, version)?, broker),
+            &modern::heartbeat(decode_body(&mut frame, version)?, version, broker),
         ),
         _ => unreachable!("every advertised API has a handler"),
     }?;
@@ -467,7 +467,12 @@ fn produce(request: ProduceRequest, broker: &Broker) -> ProduceResponse {
                         .and_then(|()| appended.next().unwrap())
                         .and_then(|append| append.wait())
                     {
-                        Ok(offset) => response.with_base_offset(offset).with_log_start_offset(-1),
+                        Ok(offset) => {
+                            if broker.diskless() {
+                                broker.wake.acknowledged(name.as_str(), index, offset);
+                            }
+                            response.with_base_offset(offset).with_log_start_offset(-1)
+                        }
                         Err(code) => response.with_error_code(code),
                     }
                 })

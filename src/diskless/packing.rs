@@ -1,5 +1,5 @@
 use super::catalog::{BatchRef, Catalog};
-use super::pins::Pins;
+use super::pins::{Pin, Pins};
 use super::{STORAGE_ERROR, io_failure};
 use bytes::Bytes;
 use kafka_rust_core::blob::Blob;
@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 // One individually valid batch larger than the target gets a dedicated object.
-const TARGET: usize = 4 * 1024 * 1024;
+pub(crate) const OBJECT_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_LINGER_MS: u64 = 3;
-const MAX_BATCHES: usize = 128;
+pub(crate) const MAX_BATCHES: usize = 128;
 
 pub(crate) struct Pending(Receiver<Result<i64, i16>>);
 impl Pending {
@@ -55,52 +55,81 @@ impl Packer {
         };
         let linger = Duration::from_millis(linger);
         let (sender, queue) = mpsc::sync_channel(4);
-        thread::Builder::new().name("blob-pack".into()).spawn(move || {
-            let mut waiting = VecDeque::new();
-            loop {
-                if waiting.is_empty() {
-                    let Ok(request) = queue.recv() else { break };
-                    waiting.extend(request);
-                }
-                let mut group = gather(&mut waiting,&queue,linger);
-                let key = format!("{}/{}.batch", db.cluster_id, Uuid::new_v4());
-                let uploaded = (|| {
-                    let mut guard = pins.pin()?;
-                    guard.register(&key)?;
-                    let mut bytes = Vec::with_capacity(group.iter().map(|j| j.data.len()).sum());
-                    for job in &mut group {
-                        job.batch.key.clone_from(&key);
-                        job.batch.object_offset = bytes.len() as i64;
-                        bytes.extend_from_slice(&job.data);
-                    }
-                    blobs.put_new(&key,&bytes)?;
-                    #[cfg(feature="diskless-crash-tests")]
-                    if pause.is_some() {
-                        eprintln!("DISKLESS_UPLOADED object={key} batches={} bytes={}",group.len(),bytes.len());
-                    }
-                    Ok(guard)
-                })().map_err(io_failure);
-                // Keep the pin until every publication has committed or failed.
-                for job in group {
-                    let result = match &uploaded {
+        // A rendezvous allows exactly one group to gather/upload while the
+        // preceding one publishes. Handoffs and publications stay in FIFO order.
+        let (ready, uploaded) = mpsc::sync_channel::<(Vec<Job>, Result<Pin, i16>)>(0);
+        let cluster_id = db.cluster_id.clone();
+        #[cfg(feature = "diskless-crash-tests")]
+        let trace_upload = pause.is_some();
+        thread::Builder::new()
+            .name("blob-publish".into())
+            .spawn(move || {
+                for (group, pin) in uploaded {
+                    let offsets = match &pin {
                         Err(code) => Err(*code),
                         Ok(_) => {
-                            #[cfg(feature="diskless-crash-tests")]
-                            at_boundary(pause.as_deref(),"after-upload",&job.batch);
-                            let offset = db.publish(&job.topic,job.partition,&job.batch);
-                            #[cfg(feature="diskless-crash-tests")]
-                            if let Ok(base) = offset {
-                                eprintln!("DISKLESS_PUBLISHED pid={} epoch={} sequence={} base={base}",
-                                    job.batch.producer_id,job.batch.epoch,job.batch.sequence);
-                                at_boundary(pause.as_deref(),"after-commit",&job.batch);
+                            #[cfg(feature = "diskless-crash-tests")]
+                            for job in &group {
+                                at_boundary(pause.as_deref(), "after-upload", &job.batch);
                             }
-                            offset
+                            let requests: Vec<_> = group
+                                .iter()
+                                .map(|j| (j.topic.as_str(), j.partition, &j.batch))
+                                .collect();
+                            db.publish_group(&requests)
                         }
                     };
-                    let _ = job.reply.send(result);
+                    for (i, job) in group.into_iter().enumerate() {
+                        let result = match &offsets {
+                            Ok(offsets) => offsets[i],
+                            Err(code) => Err(*code),
+                        };
+                        #[cfg(feature = "diskless-crash-tests")]
+                        if let Ok(base) = result {
+                            eprintln!(
+                                "DISKLESS_PUBLISHED pid={} epoch={} sequence={} base={base}",
+                                job.batch.producer_id, job.batch.epoch, job.batch.sequence
+                            );
+                            at_boundary(pause.as_deref(), "after-commit", &job.batch);
+                        }
+                        let _ = job.reply.send(result);
+                    }
+                    drop(pin);
                 }
-            }
-        })?;
+            })?;
+        thread::Builder::new()
+            .name("blob-pack".into())
+            .spawn(move || {
+                let mut waiting = VecDeque::new();
+                loop {
+                    if waiting.is_empty() {
+                        let Ok(request) = queue.recv() else { break };
+                        waiting.extend(request);
+                    }
+                    let mut group = gather(&mut waiting, &queue, linger);
+                    let key = format!("{cluster_id}/{}.batch", Uuid::new_v4());
+                    let pin = (|| {
+                        let mut guard = pins.pin()?;
+                        guard.register(&key)?;
+                        let bytes = pack(&key, &mut group);
+                        #[cfg(feature = "diskless-crash-tests")]
+                        let size = bytes.len();
+                        blobs.put_packed(&key, bytes)?;
+                        #[cfg(feature = "diskless-crash-tests")]
+                        if trace_upload {
+                            eprintln!(
+                                "DISKLESS_UPLOADED object={key} batches={} bytes={size}",
+                                group.len()
+                            );
+                        }
+                        Ok(guard)
+                    })()
+                    .map_err(io_failure);
+                    if ready.send((group, pin)).is_err() {
+                        break;
+                    }
+                }
+            })?;
         Ok(Self(sender))
     }
 
@@ -131,12 +160,27 @@ impl Packer {
     }
 }
 
+fn pack(key: &str, jobs: &mut [Job]) -> Bytes {
+    if let [job] = jobs {
+        job.batch.key = key.to_owned();
+        job.batch.object_offset = 0;
+        return std::mem::take(&mut job.data);
+    }
+    let mut bytes = Vec::with_capacity(jobs.iter().map(|j| j.data.len()).sum());
+    for job in jobs {
+        job.batch.key = key.to_owned();
+        job.batch.object_offset = bytes.len() as i64;
+        bytes.extend_from_slice(&std::mem::take(&mut job.data));
+    }
+    Bytes::from(bytes)
+}
+
 fn gather(waiting: &mut VecDeque<Job>, queue: &Receiver<Vec<Job>>, linger: Duration) -> Vec<Job> {
     let until = Instant::now() + linger;
     let first = waiting.pop_front().unwrap();
     let mut size = first.data.len();
     let mut group = vec![first];
-    while group.len() < MAX_BATCHES && size < TARGET {
+    while group.len() < MAX_BATCHES && size < OBJECT_TARGET_BYTES {
         if waiting.is_empty() {
             let Some(left) = until.checked_duration_since(Instant::now()) else {
                 break;
@@ -146,7 +190,7 @@ fn gather(waiting: &mut VecDeque<Job>, queue: &Receiver<Vec<Job>>, linger: Durat
             };
             waiting.extend(request);
         }
-        if waiting.front().unwrap().data.len() > TARGET - size {
+        if waiting.front().unwrap().data.len() > OBJECT_TARGET_BYTES - size {
             break;
         }
         let next = waiting.pop_front().unwrap();

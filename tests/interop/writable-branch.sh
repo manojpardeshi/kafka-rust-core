@@ -100,7 +100,7 @@ trace >"$work/before"
 initial_lines=$(wc -l <"$work/initial")
 tail -n "+$((initial_lines + 1))" "$work/before" >"$work/seed-requests"
 grep -Eq '"PUT [^ ]+\.batch HTTP/' "$work/seed-requests"
-grep -Eq '"GET [^ ]+\.batch HTTP/' "$work/seed-requests"
+# The seeding broker can satisfy all reads from its successful uploads.
 "$root/target/debug/kbr" branch create "$branch" --from prod --topic "$topic"
 trace >"$work/after"
 cmp "$work/before" "$work/after"

@@ -257,3 +257,109 @@ fn gc_rechecks_after_inflight_put_and_resumes_tombstoned_deletes() {
     drop(lost);
     drop(root.readers.pin().unwrap());
 }
+
+#[test]
+#[ignore = "requires disposable KAFKA_POSTGRES_URL and Azure Blob container"]
+fn next_upload_overlaps_blocked_publication_and_preserves_sequence_order() {
+    let _isolated = GC_TEST.lock().unwrap();
+    let url = std::env::var("KAFKA_POSTGRES_URL").unwrap();
+    let root = Diskless::open(ROOT).unwrap();
+    let topic = Uuid::new_v4().to_string();
+    root.create(&topic, 1, false).unwrap();
+    // A fresh branch has an exclusive object prefix, even on a shared container.
+    let branch = Uuid::new_v4().to_string();
+    kafka_rust_core::branch::create_branch(&url, &branch, ROOT, &topic).unwrap();
+    let store = Diskless::open(&branch).unwrap();
+    let (pid, _) = store.init_producer().unwrap();
+    let send = |seq| {
+        store
+            .submit(vec![(topic.clone(), 0, record(seq as u8, pid, seq))])
+            .pop()
+            .unwrap()
+            .unwrap()
+    };
+    let mut observer = store.db.connection().unwrap();
+    let mut lock = observer.transaction().unwrap();
+    lock.query_one(
+        "SELECT p.id FROM kafka_diskless.branch_partitions p
+         JOIN kafka_diskless.branch_topics t ON p.topic_id=t.topic_id
+         JOIN kafka_diskless.branches b ON b.cluster_id=t.cluster_id
+         WHERE b.name=$1 FOR UPDATE OF p",
+        &[&branch],
+    )
+    .unwrap();
+    let first = send(0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !lock.query_one(
+        "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        &[],
+    ).unwrap().get::<_, bool>(0) {
+        assert!(Instant::now() < deadline, "first publisher did not wait on the head");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let second = send(1);
+    loop {
+        let mut count = 0;
+        store
+            .blobs
+            .visit_prefix(store.cluster_id(), |_| {
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        if count == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second upload did not finish while the first publication was blocked"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(store.end_offset(&topic, 0), Ok(0));
+    lock.commit().unwrap();
+    assert_eq!((first.wait(), second.wait()), (Ok(0), Ok(1)));
+    assert_eq!(store.end_offset(&topic, 0), Ok(2));
+}
+
+#[test]
+fn adjacent_cold_batches_share_a_get_and_validate_individual_digests() {
+    let batch = record(1, 0, 0);
+    let size = batch.len();
+    let refs: Vec<_> = (0..6)
+        .map(|i| Stored {
+            base: i,
+            key: if i == 5 { "second" } else { "first" }.into(),
+            object_offset: [0, 1, 2, 3, 5, 0][i as usize] * size as i64,
+            digest: Sha256::digest(&batch).into(),
+            size: size as i32,
+        })
+        .collect();
+    let reads = std::cell::RefCell::new(Vec::new());
+    let cached = |key: &str, start: u64, _| {
+        (key == "first" && start == 2 * size as u64).then(|| batch.clone())
+    };
+    let load = |key: &str, start: u64, bytes: u64| {
+        reads
+            .borrow_mut()
+            .push((key.to_owned(), start / size as u64, bytes / size as u64));
+        Ok(Bytes::from(batch.repeat(bytes as usize / size)))
+    };
+    let records = read_batches(&refs, cached, load).unwrap();
+    assert_eq!(
+        &*reads.borrow(),
+        &[
+            ("first".into(), 0, 2),
+            ("first".into(), 3, 1),
+            ("first".into(), 5, 1),
+            ("second".into(), 0, 1)
+        ]
+    );
+    for (i, bytes) in records.chunks_exact(size).enumerate() {
+        assert_eq!(i64::from_be_bytes(bytes[..8].try_into().unwrap()), i as i64);
+        assert_eq!(bytes[16..], batch[16..]);
+    }
+    let mut bad = refs;
+    bad[1].digest[0] ^= 1;
+    assert_eq!(read_batches(&bad, cached, load), Err(STORAGE_ERROR));
+}
