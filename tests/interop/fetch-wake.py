@@ -1,6 +1,7 @@
 """Measure idle Fetch requests, LISTEN recovery and packed object reads on two brokers."""
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import socket
 import struct
@@ -158,7 +159,7 @@ def idle_and_wake(reader, writer, kbr, reader_application):
           f"cross_broker_wake_seconds={elapsed:.3f} relisten_wake_seconds={recovered:.3f}", flush=True)
 
 
-def packed_reads(reader, writer):
+def packed_reads(reader, writer, comparison_reader=None):
     topic = "read-pack-" + uuid.uuid4().hex
     create_topic(writer, topic)
     workers, per_worker = 8, 40
@@ -185,9 +186,11 @@ def packed_reads(reader, writer):
     assert sum(counts.values()) == total and len(counts) < total // 2
     trace = os.environ.get("KAFKA_BRANCH_AZURITE_LOG")
 
-    def read_all(endpoint):
+    def read_all(endpoint, source, expected_digest=None):
         begin = os.path.getsize(trace) if trace else None
+        before = time.monotonic()
         error, start, end, records = fetch(endpoint, topic)
+        elapsed_ms = 1000 * (time.monotonic() - before)
         assert (error, start, end) == (0, 0, total)
         pos = 0
         for offset in range(total):
@@ -195,15 +198,25 @@ def packed_reads(reader, writer):
             assert base == offset and length >= 49
             pos += 12 + length
         assert pos == len(records)
+        digest = hashlib.sha256(records).digest()
+        if expected_digest is not None:
+            assert digest == expected_digest, f"record bytes differ on {source}"
+        print(f"fetch={source} fetch_ms={elapsed_ms:.2f}", flush=True)
         if trace:
             with open(trace, "rb") as log:
                 log.seek(begin)
                 lines = log.read().splitlines()
             keys = [key.encode() for key in counts]
-            return sum(b'"GET ' in line and any(key in line for key in keys) for line in lines)
-        return None
+            return digest, sum(b'"GET ' in line and any(key in line for key in keys) for line in lines)
+        return digest, None
 
-    uploaded, cold, warm = read_all(writer), read_all(reader), read_all(reader)
+    digest, uploaded = read_all(writer, "writing-broker")
+    _, cold = read_all(reader, "cold-reader", digest)
+    _, warm = read_all(reader, "cached-reader", digest)
+    if comparison_reader:
+        _, comparison = read_all(comparison_reader, "comparison-cold-reader", digest)
+        if trace:
+            assert comparison == len(counts), (comparison, len(counts))
     if trace:
         assert (uploaded, cold, warm) == (0, len(counts), 0), (uploaded, cold, warm, len(counts))
     print(f"PASS batches={total} packed_objects={len(counts)} after_upload_gets={uploaded} "
@@ -228,11 +241,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reader")
     parser.add_argument("writer", help="separate broker process serving the same root catalog")
+    parser.add_argument("--packed-only", action="store_true", help="run only the packed-object read benchmark")
+    parser.add_argument("--compare-reader", help="also fetch the same bytes from another fresh reader")
     parser.add_argument("--reader-application", help="PostgreSQL application_name used only by the reader process")
     parser.add_argument("--kbr", help="exercise catalog retention")
     parser.add_argument("--delete-branch", nargs=3, metavar=("ENDPOINT", "TOPIC", "BRANCH"))
     args = parser.parse_args()
-    idle_and_wake(args.reader, args.writer, args.kbr, args.reader_application)
-    packed_reads(args.reader, args.writer)
+    if not args.packed_only:
+        idle_and_wake(args.reader, args.writer, args.kbr, args.reader_application)
+    packed_reads(args.reader, args.writer, args.compare_reader)
     if args.delete_branch:
         deleted_branch(*args.delete_branch, args.kbr)
