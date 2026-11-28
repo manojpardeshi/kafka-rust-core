@@ -10,7 +10,7 @@ Creating a branch while producers are writing requires a precise answer to “wh
 
 ## Can I use S3 or an existing Kafka cluster?
 
-The current broker branches topics written to kbr. Its Blob adapter targets Azure, and the published tests use Azurite, the Azure emulator. Real Azure qualification, S3/MinIO, GCS and ingestion from an existing Kafka cluster are roadmap items. [Run the diskless broker](run-broker.md#run-the-diskless-development-slice) · [Roadmap](../ROADMAP.md)
+The current broker branches topics written to kbr. Its Blob adapter supports Azure Blob Storage. The preview has completed produce and fetch benchmarks against a live Central US container, and its CI suite uses Azurite. Production qualification on Azure, S3/MinIO and GCS support, and ingestion from an existing Kafka cluster are roadmap items. [Run the diskless broker](run-broker.md#run-the-diskless-development-slice) · [Roadmap](../ROADMAP.md)
 
 ## How is this different from MirrorMaker 2?
 
@@ -28,6 +28,29 @@ kbr's focus is a writable fork at a chosen offset boundary for each selected par
 | Tansu | This Rust broker offers several storage engines, including PostgreSQL and S3, and can write schema-backed topics as Iceberg or Delta Lake tables. [Tansu broker guide](https://docs.tansu.io/docs/cli-broker) |
 
 ## What latency, throughput and storage traffic have been measured?
+
+### Azure Blob and Azurite benchmark
+
+The same `v0.3.0-preview` binary, librdkafka 2.16.0 clients, and PostgreSQL 17.12 ran on a Mac mini for both tests. Azurite 3.35.0 ran on loopback. For the live run, the broker accessed a private Hot LRS Blob container in **Central US** over HTTPS. End-to-end latency for operations that accessed Azure includes that network trip. A broker deployed in Central US would have a different network path. [Tested release](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview)
+
+**Produce.** Each producer sent 64-byte values to one partition with `acks=all` and one outstanding request. The broker used its default 3 ms packing window. Each row gives the median of three five-second runs at that concurrency, including the median of the three per-run p50 and p95 values. Write latency covers the client call to `produce()` through acknowledgment in `flush()`. Both backends returned contiguous offsets and recorded one manifest transaction per packed object. [Throughput probe](../tests/interop/produce-throughput.py)
+
+| Producers | Azure req/s | Azurite req/s | Azure p50 / p95 (ms) | Azurite p50 / p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 17.5 | 69.9 | 54.92 / 60.88 | 14.12 / 17.26 |
+| 4 | 70.3 | 286.8 | 56.23 / 63.08 | 13.76 / 17.16 |
+| 16 | 256.8 | 1,331.7 | 61.56 / 70.21 | 12.20 / 14.21 |
+| 32 | 303.2 | 3,196.2 | 105.77 / 113.98 | 9.97 / 11.13 |
+
+**Fetch.** Each backend stored 320 one-record batches in 40 objects. A separate reader fetched the full range cold, then fetched it again with its cache populated. Each value below is a single observation. [Read workload](../tests/interop/fetch-wake.py)
+
+| Reader | Azure Blob (ms) | Azurite (ms) |
+| --- | ---: | ---: |
+| Writing broker immediately after upload | 4.74 | 4.78 |
+| Separate reader, cold | 2,028.98 | 34.66 |
+| Same reader, cached repeat | 7.47 | 2.69 |
+
+### Earlier Azurite measurements
 
 **Repository measurements.** One release-build run used PostgreSQL 17 and Azurite on one host, 64-byte records, one partition, `acks=all`, and one outstanding request per producer. At 1, 4, 16 and 32 producers, it recorded 63, 235, 946 and 2,115 acknowledged requests/s respectively over five seconds per setting. At 32 producers the median client-side write took 14.62 ms and p95 took 21.15 ms, timed from `produce()` through acknowledgment in `flush()`. [Published workload and throughput results](../tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks) · [Latency probe](../tests/interop/produce-throughput.py)
 

@@ -4,7 +4,7 @@ Fork a Kafka topic at its current end or at a past commit time. The parent and b
 
 **[Try the Docker demo](#quickstart) · [Download the preview binaries](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [How it works and FAQ](docs/faq.md) · [CI results](https://github.com/manojpardeshi/kbr/actions/workflows/headless-ci.yml?query=branch%3Amain)**
 
-This preview branches topics written to Kbr, a single Rust broker with plaintext Kafka listeners. It stores record batches in Azure Blob Storage and tracks offsets in PostgreSQL. The published tests use Azurite, the Azure Blob emulator.
+This preview branches topics written to Kbr, a single Rust broker with plaintext Kafka listeners. It stores record batches in Azure Blob Storage and tracks offsets in PostgreSQL. The Compose demo uses Azurite, the local Azure Blob emulator.
 
 ![Terminal recording of the Compose demo. The parent and branch read shared offsets 0–41, then read different records at offset 42.](docs/assets/quickstart.gif)
 
@@ -97,15 +97,17 @@ Each listener reports its own address and cluster ID, so clients never mix branc
 | Compression | gzip, Snappy, LZ4 and Zstandard, stored as sent | |
 | Consumer groups | Classic and KIP-848 (`group.protocol=consumer`) with Java and librdkafka for explicit topic subscriptions. | Regular-expression subscriptions with KIP-848 |
 | Branches | Current end or past instant, many topics at once, isolated consumer groups, deletion | `branch list`, `branch reset`, branches of branches |
-| Storage | Azure Blob Storage, tested on Azurite, with PostgreSQL | Qualification on real Azure, S3 and GCS |
+| Storage | PostgreSQL and Azure Blob Storage. Produce and fetch benchmarked against live Azure and Azurite. | Production qualification on Azure, S3 and GCS backends |
 | Operations | Retention by offset, scheduled time- and size-based retention with automatic garbage collection, token-protected admin endpoint on localhost | TLS, SASL, ACLs, multiple brokers |
 | Sources | Topics written to this broker | Mirroring an existing Kafka cluster (MSK, Confluent or self-hosted) |
 
 A replayed consumer can still send real emails or charge real cards. Point it at sandbox services before you start it on a branch.
 
-## Performance on the emulator
+## Azure Blob and Azurite performance
 
-An independent review measured **319 acknowledged Produce requests/s** with 32 producers on one broker backed by PostgreSQL and Azurite. The same review series saw about **10 ms median write latency** during a separate garbage-collection test. The workloads differ. Batch size and concurrency matter, and these numbers describe emulator runs. [Measurements and methodology](docs/faq.md) · [Reproduce the repository benchmark](tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks)
+With 32 producers writing 64-byte records to one partition, the preview acknowledged **303 requests/s with Azure Blob** and **3,196 requests/s with Azurite**. The p95 write latency was 114 ms and 11 ms, respectively. The broker and clients ran on the same host for both tests. The Azure measurements include the HTTPS network trip to **Central US**. Azurite ran on loopback.
+
+A cold read of 320 batches took 2.03 s with Azure and 34.66 ms with Azurite. Repeating it on the same reader took 7.47 ms and 2.69 ms, respectively. [Workload, producer counts, and read timings](docs/faq.md#azure-blob-and-azurite-benchmark)
 
 ## Learn more
 
