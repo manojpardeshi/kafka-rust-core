@@ -105,9 +105,14 @@ A replayed consumer can still send real emails or charge real cards. Point it at
 
 ## Azure Blob and Azurite performance
 
-With 32 producers writing 64-byte records to one partition, the preview acknowledged **303 requests/s with Azure Blob** and **3,196 requests/s with Azurite**. The p95 write latency was 114 ms and 11 ms, respectively. The broker and clients ran on the same host for both tests. The Azure measurements include the HTTPS network trip to **Central US**. Azurite ran on loopback.
+One asynchronous producer sending **1 KiB records** to one partition with 10 ms linger and 64 KiB batches achieved the following on `v0.3.0-preview`. Each Produce request carried one batch averaging 62.8 records. Rates cover the first enqueue through the last acknowledgment.
 
-A cold read of 320 batches took 2.03 s with Azure and 34.66 ms with Azurite. Repeating it on the same reader took 7.47 ms and 2.69 ms, respectively. [Workload, producer counts, and read timings](docs/faq.md#azure-blob-and-azurite-benchmark)
+| Blob backend | Acknowledged records/s | Payload MB/s |
+| --- | ---: | ---: |
+| Azure Blob, Central US over HTTPS | 1,008 | 1.03 |
+| Azurite, loopback | 6,724 | 6.89 |
+
+For **single-record latency**, 32 producers each waited for acknowledgment after every 64-byte record. The preview handled 303 requests/s on Azure (114 ms p95) and 3,196 requests/s on Azurite (11 ms p95). The broker, clients and PostgreSQL ran on one host. All live Blob operations included the network trip from that host to **Central US**. [Scripts, settings and cold-read timings](docs/faq.md#azure-blob-and-azurite-benchmark)
 
 ## Learn more
 
