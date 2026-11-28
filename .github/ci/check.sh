@@ -145,7 +145,11 @@ if [[ -e tests/interop/librdkafka-groups.py || -e tests/interop/retention-policy
   "$KAFKA_TEST_PYTHON" tests/interop/librdkafka-groups.py --broker target/release/kafka-broker
   "$KAFKA_TEST_PYTHON" tests/interop/retention-policy.py --bin-dir target/release
 fi
-tests/interop/runtime-review.sh
+# The idle-fetch probe counts all transactions in its database. Isolate it from
+# maintenance activity left by the preceding retention and GC workloads.
+PGPASSWORD=kafka-test "$postgres_bin/createdb" -h 127.0.0.1 -p 15432 -U kafka fetch_runtime
+KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:15432/fetch_runtime?sslmode=disable' \
+  tests/interop/runtime-review.sh
 
 stage 'Packed-object crash recovery'
 cargo build --locked --features diskless-crash-tests --bins
