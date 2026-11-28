@@ -59,6 +59,5 @@ for address in [root,child]:
     groups.append(meta.cluster_id)
 assert all(groups) and groups[0] != groups[1]
 PY
-"$python" "$here/fetch-wake.py" "$reader" "$writer"
-env -u KAFKA_POSTGRES_URL "$bin/kbr" branch delete "$branch"
+"$python" "$here/fetch-wake.py" "$reader" "$writer" --kbr "$bin/kbr" --delete-branch "$child" "$topic" "$branch"
 echo "PASS authenticated administration and multi-branch listeners"

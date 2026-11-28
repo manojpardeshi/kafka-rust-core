@@ -7,10 +7,13 @@ use kafka_rust_core::branch::ROOT;
 use kafka_rust_core::catalog_db::{
     config, connect, database_error, prepare_schema, recover_root_history, seal_roots,
 };
-use postgres::{Client, Config, GenericClient, Transaction};
+use postgres::{Client, Config, GenericClient};
 use uuid::Uuid;
 
 use crate::broker::{MAX_PARTITIONS, Topic, valid_name};
+
+#[path = "publication.rs"]
+mod publication;
 
 const STORAGE_ERROR: i16 = ResponseError::KafkaStorageError.code();
 const UNKNOWN_PARTITION: i16 = ResponseError::UnknownTopicOrPartition.code();
@@ -424,67 +427,9 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
     pub fn publish(&self, name: &str, partition: i32, batch: &BatchRef) -> Result<i64, i16> {
-        if batch.count <= 0 || batch.size <= 0 || batch.key.is_empty() {
-            return Err(ResponseError::InvalidRecord.code());
-        }
-        let mut client = self.connection()?;
-        let mut tx = client.transaction().map_err(storage_error)?;
-        let Head { id, end: base, .. } = self.head(&mut tx, name, partition, true)?;
-        let producer = match batch.producer_id {
-            -1 if batch.epoch == -1 && batch.sequence == -1 => None,
-            0.. if batch.epoch >= 0 && batch.sequence >= 0 => {
-                if let Some(previous) = self.previous_offset(&mut tx, id, batch)? {
-                    tx.commit().map_err(storage_error)?;
-                    if self.child.is_none() {
-                        seal_committed_roots(&mut client, &[id]);
-                    }
-                    return Ok(previous);
-                }
-                Some(batch.producer_id)
-            }
-            _ => return Err(ResponseError::InvalidRecord.code()),
-        };
-        let end = base
-            .checked_add(i64::from(batch.count))
-            .ok_or(STORAGE_ERROR)?;
-        tx.execute(
-            &format!(
-                "INSERT INTO {}
-                (partition_id, base_offset, record_count, object_key, digest, size_bytes,
-                 producer_id, producer_epoch, base_sequence,object_offset,max_timestamp)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,$10,$11)",
-                self.batch_table()
-            ),
-            &[
-                &id,
-                &base,
-                &batch.count,
-                &batch.key,
-                &&batch.digest[..],
-                &batch.size,
-                &producer,
-                &producer.map(|_| batch.epoch),
-                &producer.map(|_| batch.sequence),
-                &batch.object_offset,
-                &batch.max_timestamp,
-            ],
-        )
-        .map_err(storage_error)?;
-        tx.execute(
-            if self.child.is_some() {
-                "UPDATE kafka_diskless.branch_partitions SET next_offset = $2 WHERE id = $1"
-            } else {
-                "UPDATE kafka_diskless.root_partitions SET next_offset = $2 WHERE id = $1"
-            },
-            &[&id, &end],
-        )
-        .map_err(storage_error)?;
-        tx.commit().map_err(storage_error)?;
-        if self.child.is_none() {
-            seal_committed_roots(&mut client, &[id]);
-        }
-        Ok(base)
+        self.publish_group(&[(name, partition, batch)])?[0]
     }
 
     pub fn end(&self, name: &str, partition: i32) -> Result<i64, i16> {
@@ -660,69 +605,13 @@ impl Catalog {
         }
         Ok((head.start, end, result))
     }
-
-    // Called with the partition locked. The committed references double as the producer
-    // state, so the high watermark and the retry answer always advance in the same commit.
-    fn previous_offset(
-        &self,
-        tx: &mut Transaction<'_>,
-        partition: Uuid,
-        batch: &BatchRef,
-    ) -> Result<Option<i64>, i16> {
-        let producer = if let Some(child) = &self.child {
-            tx.query_opt(
-                "SELECT epoch FROM kafka_diskless.branch_producers
-                 WHERE id = $1 AND cluster_id = $2 FOR SHARE",
-                &[&batch.producer_id, &child.cluster_id],
-            )
-        } else {
-            tx.query_opt(
-                "SELECT epoch FROM kafka_diskless.producers WHERE id = $1 FOR SHARE",
-                &[&batch.producer_id],
-            )
-        };
-        let producer = producer
-            .map_err(storage_error)?
-            .ok_or(ResponseError::UnknownProducerId.code())?;
-        if producer.get::<_, i16>(0) != batch.epoch {
-            return Err(ResponseError::InvalidProducerEpoch.code());
-        }
-        let history = tx
-            .query(
-                &format!(
-                    "SELECT base_sequence, record_count, digest, base_offset FROM {}
-                     WHERE partition_id = $1 AND producer_id = $2 AND producer_epoch = $3
-                     ORDER BY base_offset DESC LIMIT 5",
-                    self.batch_table()
-                ),
-                &[&partition, &batch.producer_id, &batch.epoch],
-            )
-            .map_err(storage_error)?;
-        let expected = history.first().map_or(0, |row| {
-            // Kafka sequence numbers range from 0 through i32::MAX, inclusive.
-            let sequence = row.get::<_, i32>(0) as u32;
-            let count = row.get::<_, i32>(1) as u32;
-            ((sequence + count) & i32::MAX as u32) as i32
-        });
-        if batch.sequence == expected {
-            return Ok(None);
-        }
-        for row in history {
-            if row.get::<_, i32>(0) == batch.sequence
-                && row.get::<_, i32>(1) == batch.count
-                && row.get::<_, &[u8]>(2) == batch.digest
-            {
-                return Ok(Some(row.get(3)));
-            }
-        }
-        Err(SEQUENCE_ERROR)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kafka_rust_core::branch::{create_branch, create_branch_at, create_branch_partitions};
+    use postgres::Transaction;
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, SystemTime};
@@ -1246,6 +1135,72 @@ mod tests {
         assert_eq!(read(&root, &orders, 1, 5), (6, vec![(5, 8)]));
         assert_eq!(read(&root, &orders, 2, 0), (0, vec![]));
         assert_eq!(read(&root, &payments, 0, 4), (5, vec![(4, 4)]));
+    }
+
+    #[test]
+    #[ignore = "requires disposable PostgreSQL with track_commit_timestamp=on"]
+    fn packed_publication_is_atomic_and_rejects_only_invalid_jobs() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let db = Catalog::open(&url, "catalog-integration-test").unwrap();
+        let name = Uuid::new_v4().to_string();
+        let topic = db.create(&name, 2, false).unwrap();
+        let (pid, _) = db.init_producer().unwrap();
+        let key = Uuid::new_v4().to_string();
+        let packed = |seq, count, digest, offset| {
+            let mut b = batch(pid, seq, count, digest);
+            b.key.clone_from(&key);
+            b.object_offset = offset;
+            b
+        };
+        let first = packed(0, 3, 11, 0);
+        let conflict = packed(0, 3, 12, 100);
+        let second = packed(3, 1, 13, 200);
+        let skipped = packed(8, 1, 14, 300);
+        let other = packed(0, 1, 15, 400);
+        let requests = [
+            (name.as_str(), 1, &other),
+            (&name, 0, &first),
+            (&name, 0, &first),
+            (&name, 0, &conflict),
+            (&name, 0, &skipped),
+            (&name, 2, &first),
+            (&name, 0, &second),
+        ];
+        let expected = [
+            Ok(0),
+            Ok(0),
+            Ok(0),
+            Err(SEQUENCE_ERROR),
+            Err(SEQUENCE_ERROR),
+            Err(UNKNOWN_PARTITION),
+            Ok(3),
+        ];
+        assert_eq!(db.publish_group(&requests).unwrap(), expected);
+        assert_eq!(db.publish_group(&requests).unwrap(), expected);
+        assert_eq!((db.end(&name, 0), db.end(&name, 1)), (Ok(4), Ok(1)));
+        let mut client = db.connection().unwrap();
+        let manifests = client.query_one(
+            "SELECT count(*), count(DISTINCT xmin::text) FROM kafka_diskless.batches WHERE object_key=$1",
+            &[&key],
+        ).unwrap();
+        assert_eq!(
+            (manifests.get::<_, i64>(0), manifests.get::<_, i64>(1)),
+            (3, 1)
+        );
+        let seals = client.query_one(
+            "SELECT count(*), count(committed_at), count(DISTINCT committed_at)
+             FROM kafka_diskless.root_checkpoints c JOIN kafka_diskless.root_partitions p ON p.id=c.partition_id
+             WHERE p.topic_id=$1 AND c.end_offset>0",
+            &[&topic.id],
+        ).unwrap();
+        assert_eq!(
+            (
+                seals.get::<_, i64>(0),
+                seals.get::<_, i64>(1),
+                seals.get::<_, i64>(2)
+            ),
+            (2, 2, 1)
+        );
     }
 
     #[test]

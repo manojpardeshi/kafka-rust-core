@@ -59,7 +59,7 @@ In both runs the next write got offset 2. The final history contained three reco
 | Multi-partition topics, compressed batches, indexed timestamp lookup and idempotent retries | Java and librdkafka interoperability with PostgreSQL and Azurite |
 | Disk-backed three-broker replication and leader failover | Archived at [v0.2.0](https://github.com/manojpardeshi/kafka-rust-core/releases/tag/v0.2.0) |
 | Writable fork of selected root topics at their current ends or one retained commit time | Available on `main` with `kbr branch create [--at TIMESTAMP]` |
-| Branch-isolated consumer groups and durable offset commits | Tested with stock Java classic and KIP-848 consumers |
+| Branch-isolated consumer groups and durable offset commits | Tested with Java and librdkafka classic and KIP-848 consumers |
 | Historical group checkpoints, mirroring and the one-command demo | Planned for v0.3.0 |
 | Schema-aware masked branches | Planned for v0.4.0 |
 

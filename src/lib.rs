@@ -49,6 +49,7 @@ pub mod catalog_db {
         include_str!("diskless/objects.sql"),
         include_str!("diskless/notifications.sql"),
         include_str!("diskless/offset_metadata.sql"),
+        include_str!("diskless/notify_heads.sql"),
     ];
     fn recorded_version(tx: &mut Transaction<'_>) -> io::Result<Option<i32>> {
         let present: bool = tx

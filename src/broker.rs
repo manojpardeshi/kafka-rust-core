@@ -387,7 +387,17 @@ impl Broker {
             Mode::Single(s) => s
                 .fetch(name, p, offset, max_bytes)
                 .map(|(end, data)| (0, end, data)),
-            Mode::Diskless(s) => s.fetch(name, p, offset, max_bytes),
+            Mode::Diskless(s) => {
+                let key = (name.to_owned(), p);
+                match self.wake.empty_head(&key, offset) {
+                    Ok((start, end)) => Ok((start, end, Vec::new())),
+                    Err(generation) => {
+                        let (start, end, records) = s.fetch(name, p, offset, max_bytes)?;
+                        self.wake.remember(key, generation, start, end);
+                        Ok((start, end, records))
+                    }
+                }
+            }
         }
     }
 

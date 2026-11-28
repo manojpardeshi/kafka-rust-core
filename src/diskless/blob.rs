@@ -16,6 +16,7 @@ const EMULATOR_ACCOUNT: &str = "devstoreaccount1";
 const EMULATOR_KEY: &str =
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 const EMULATOR_ENDPOINT: &str = "http://127.0.0.1:10000/devstoreaccount1";
+const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Blob {
@@ -40,6 +41,10 @@ impl Blob {
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| invalid(format!("{name} is required")))
         };
+        let cache_bytes = read("KAFKA_BLOB_CACHE_BYTES")?.map_or(Ok(DEFAULT_CACHE_BYTES), |v| {
+            v.parse::<usize>()
+                .map_err(|_| invalid("KAFKA_BLOB_CACHE_BYTES must be a nonnegative integer"))
+        })?;
         let emulator = match read("KAFKA_AZURE_USE_EMULATOR")?.as_deref() {
             None | Some("false") => false,
             Some("true") => true,
@@ -97,7 +102,7 @@ impl Blob {
         let runtime = Builder::new_current_thread().enable_all().build()?;
         Ok(Self {
             store,
-            cache: Default::default(),
+            cache: std::sync::Mutex::new(cache::Cache::new(cache_bytes)),
             runtime,
             identity: format!("azure:{account}:{endpoint}/{container}"),
         })
@@ -108,11 +113,15 @@ impl Blob {
     }
 
     pub fn put_new(&self, key: &str, data: &[u8]) -> io::Result<()> {
+        self.put_packed(key, Bytes::copy_from_slice(data))
+    }
+
+    pub fn put_packed(&self, key: &str, data: Bytes) -> io::Result<()> {
         let path = blob_path(key)?;
         self.runtime.block_on(async {
             let put = self.store.put_opts(
                 &path,
-                Bytes::copy_from_slice(data).into(),
+                data.clone().into(),
                 PutOptions::from(PutMode::Create),
             );
             tokio::time::timeout(OPERATION_TIMEOUT, put)
@@ -127,13 +136,23 @@ impl Blob {
                     ),
                     error => map_error(error, "Azure Blob upload failed"),
                 })?;
+            self.cache.lock().unwrap().insert(key, 0, data);
             Ok(())
         })
     }
 
     pub fn get_range(&self, key: &str, start: u64, size: u64) -> io::Result<Vec<u8>> {
-        if let Some(data) = self.cache.lock().unwrap().get(key, start, size) {
-            return Ok(data.to_vec());
+        self.range_bytes(key, start, size)
+            .map(|bytes| bytes.to_vec())
+    }
+
+    pub fn cached_range(&self, key: &str, start: u64, size: u64) -> Option<Bytes> {
+        self.cache.lock().unwrap().get(key, start, size)
+    }
+
+    pub fn range_bytes(&self, key: &str, start: u64, size: u64) -> io::Result<Bytes> {
+        if let Some(data) = self.cached_range(key, start, size) {
+            return Ok(data);
         }
         let path = blob_path(key)?;
         let end = start
@@ -153,11 +172,8 @@ impl Blob {
                     "truncated Blob range",
                 ));
             }
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(key, start, size, data.clone());
-            Ok(data.to_vec())
+            self.cache.lock().unwrap().insert(key, start, data.clone());
+            Ok(data)
         })
     }
 

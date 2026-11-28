@@ -82,7 +82,7 @@ fn consumer_group_api_versions_are_diskless_only() {
         (ApiKey::OffsetCommit, 2, 9),
         (ApiKey::OffsetFetch, 2, 9),
         (ApiKey::InitProducerId, 0, 2),
-        (ApiKey::ConsumerGroupHeartbeat, 0, 0),
+        (ApiKey::ConsumerGroupHeartbeat, 0, 1),
     ] {
         assert!(!local.api_keys.iter().any(|key| key.api_key == api as i16));
         let advertised = diskless

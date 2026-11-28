@@ -14,15 +14,31 @@ use uuid::Uuid;
 
 pub(super) fn heartbeat(
     req: ConsumerGroupHeartbeatRequest,
+    version: i16,
     broker: &Broker,
 ) -> ConsumerGroupHeartbeatResponse {
-    let result = process(req, broker);
+    if req
+        .subscribed_topic_regex
+        .as_ref()
+        .is_some_and(|regex| !regex.is_empty())
+    {
+        return ConsumerGroupHeartbeatResponse::default()
+            .with_error_code(E::UnsupportedVersion.code())
+            .with_error_message(Some(StrBytes::from_static_str(
+                "Topic regex subscriptions are unsupported",
+            )));
+    }
+    let result = process(req, version, broker);
     result.unwrap_or_else(|code| ConsumerGroupHeartbeatResponse::default().with_error_code(code))
 }
 fn process(
     req: ConsumerGroupHeartbeatRequest,
+    version: i16,
     broker: &Broker,
 ) -> Result<ConsumerGroupHeartbeatResponse, i16> {
+    if version >= 1 && req.member_id.is_empty() {
+        return Err(E::InvalidRequest.code());
+    }
     if req.instance_id.is_some() {
         return Err(E::UnsupportedVersion.code());
     }
@@ -84,4 +100,29 @@ fn process(
         .with_member_epoch(epoch)
         .with_heartbeat_interval_ms(HEARTBEAT_MS)
         .with_assignment(assignment))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kafka_protocol::messages::GroupId;
+
+    #[test]
+    fn heartbeat_v1_rejects_missing_member_id_and_regex_subscriptions() {
+        let work = tempfile::tempdir().unwrap();
+        let broker = Broker::open(work.path(), 1024, "127.0.0.1".into(), 9092).unwrap();
+        let request = ConsumerGroupHeartbeatRequest::default()
+            .with_group_id(GroupId(StrBytes::from_static_str("test-group")))
+            .with_rebalance_timeout_ms(30_000);
+        assert_eq!(
+            heartbeat(request.clone(), 1, &broker).error_code,
+            E::InvalidRequest.code()
+        );
+        let request = request
+            .with_member_id(StrBytes::from_static_str("client-generated-id"))
+            .with_subscribed_topic_regex(Some(StrBytes::from_static_str("orders-.*")));
+        let response = heartbeat(request, 1, &broker);
+        assert_eq!(response.error_code, E::UnsupportedVersion.code());
+        assert!(response.assignment.is_none());
+    }
 }

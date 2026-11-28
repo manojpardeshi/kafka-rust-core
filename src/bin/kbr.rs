@@ -9,6 +9,7 @@ const HELP: &str = "\
 Usage: kbr branch create NAME --from PARENT --topic TOPIC [--topic TOPIC ...] [--at RFC3339]
        kbr branch delete NAME
        kbr retention BRANCH --topic TOPIC --partition N --before OFFSET
+       kbr maintain BRANCH --topic TOPIC [--retention-ms N] [--retention-bytes N] [--interval-seconds N] [--gc-min-age-seconds N]
        kbr gc [--min-age-seconds N]
        kbr admin serve 127.0.0.1:PORT
        kbr --license
@@ -102,7 +103,7 @@ fn main() -> ExitCode {
         [] | ["-h" | "--help"]
             | ["branch", "-h" | "--help"]
             | ["branch", "create" | "delete", "-h" | "--help"]
-            | ["gc" | "retention", "-h" | "--help"]
+            | ["maintain" | "gc" | "retention", "-h" | "--help"]
     ) {
         println!("{HELP}");
         return ExitCode::SUCCESS;
@@ -110,7 +111,7 @@ fn main() -> ExitCode {
 
     if matches!(
         args.as_slice(),
-        ["branch", "delete", ..] | ["gc" | "retention", ..]
+        ["branch", "delete", ..] | ["maintain" | "gc" | "retention", ..]
     ) {
         return maintenance(&args);
     }
@@ -165,6 +166,54 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_policy<'a>(
+    options: &[&'a str],
+) -> Result<(&'a str, kafka_rust_core::lifecycle::RetentionPolicy), ()> {
+    use std::collections::BTreeMap;
+    let mut values = BTreeMap::new();
+    for option in options.chunks(2) {
+        let [name, value] = *option else {
+            return Err(());
+        };
+        if !matches!(
+            name,
+            "--topic"
+                | "--retention-ms"
+                | "--retention-bytes"
+                | "--interval-seconds"
+                | "--gc-min-age-seconds"
+        ) || values.insert(name, value).is_some()
+        {
+            return Err(());
+        }
+    }
+    Ok((
+        *values.get("--topic").ok_or(())?,
+        kafka_rust_core::lifecycle::RetentionPolicy {
+            age_ms: values
+                .get("--retention-ms")
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| ())?,
+            bytes: values
+                .get("--retention-bytes")
+                .map(|v| v.parse())
+                .transpose()
+                .map_err(|_| ())?,
+            interval_seconds: values
+                .get("--interval-seconds")
+                .unwrap_or(&"300")
+                .parse()
+                .map_err(|_| ())?,
+            gc_grace_seconds: values
+                .get("--gc-min-age-seconds")
+                .unwrap_or(&"3600")
+                .parse()
+                .map_err(|_| ())?,
+        },
+    ))
+}
+
 fn maintenance(args: &[&str]) -> ExitCode {
     use kafka_rust_core::lifecycle::{collect_objects, delete_branch, retain_partition};
     let url = match env::var("KAFKA_POSTGRES_URL") {
@@ -181,6 +230,12 @@ fn maintenance(args: &[&str]) -> ExitCode {
     let result = match args {
         ["branch", "delete", name] => {
             delete_branch(&url, name).map(|()| format!("Deleted branch '{name}'"))
+        }
+        ["maintain", branch, options @ ..] => {
+            let Ok((topic, policy)) = parse_policy(options) else {
+                return usage();
+            };
+            policy.run(&url, branch, topic).map(|()| String::new())
         }
         ["gc"] => collect_objects(&url, 3600).map(|count| format!("Collected {count} objects")),
         ["gc", "--min-age-seconds", age] => {

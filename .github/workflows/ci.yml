@@ -90,6 +90,8 @@ jobs:
             "$KAFKA_TEST_PYTHON" tests/interop/librdkafka.py --broker target/release/kafka-broker --compression "$codec"
           done
           "$KAFKA_TEST_PYTHON" tests/interop/packed-objects.py --broker target/release/kafka-broker
+          "$KAFKA_TEST_PYTHON" tests/interop/librdkafka-groups.py --broker target/release/kafka-broker
+          "$KAFKA_TEST_PYTHON" tests/interop/retention-policy.py --bin-dir target/release
           tests/interop/runtime-review.sh
           cargo build --locked --features diskless-crash-tests --bins
           "$KAFKA_TEST_PYTHON" tests/interop/packed-crash.py --broker target/debug/kafka-broker --kbr target/debug/kbr

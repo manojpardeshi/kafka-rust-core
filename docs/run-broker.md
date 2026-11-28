@@ -42,6 +42,18 @@ Retention moves a partition's earliest readable offset to a complete batch bound
 
 Kafka magic-2 batches can use gzip, Snappy, LZ4 or Zstandard. An object holds up to 128 batches with a 4 MiB size target. A valid batch larger than 4 MiB gets its own object. Set `KAFKA_PACK_LINGER_MS` (0–250, default 3) to control the time spent waiting for concurrent writes to fill an object. A producer that waits for each acknowledgment before sending another batch offers fewer opportunities to pack. Compressed record bytes are stored in their original form. PostgreSQL indexes each new batch's maximum timestamp. The first timestamp search over older unindexed batches backfills their maxima as it reads them.
 
+### Scheduled retention and garbage collection
+
+Run one supervised maintenance process for each branch and topic that needs a retention policy. Give it the same catalog and Blob settings as the diskless listener. This example enforces seven days or 1 GiB per partition, whichever removes more of the prefix.
+
+```sh
+kbr maintain prod --topic orders --retention-ms 604800000 --retention-bytes 1073741824
+```
+
+Each sweep runs on startup and then every 300 seconds by default. Set `--interval-seconds` to change it. Size counts stored Kafka batch bytes across the visible partition, including a child’s inherited prefix. Age uses the maximum record timestamp in each batch. A newer batch, or a legacy batch without an indexed timestamp, stops age-based deletion of the prefix. Both limits advance only at whole-batch boundaries. Other branches keep their own starts. After each sweep, the worker runs catalog-wide GC with a default one-hour grace period. Set `--gc-min-age-seconds` to change it. Restart the worker for a recreated branch.
+
+The diskless broker gathers and uploads its next object while it records the preceding one. Accepted batches in each packed object publish in one manifest transaction. Root commit-time checkpoints are sealed together. Reads of adjacent batches share a Blob range request and check each batch digest. Successful uploads populate the cache on the writing listener. `KAFKA_BLOB_CACHE_BYTES` controls the per-listener byte budget (default 64 MiB, zero disables caching).
+
 ### Consumer groups in diskless mode
 
 Set `bootstrap.servers` to the desired branch listener, keep the same `group.id`, and call `subscribe()`. The stock Java 4.4.0 acceptance test uses `enable.auto.commit=false` and `commitSync()`. The committed offset identifies the next record to read. Offset metadata and the optional leader epoch are persisted with it.

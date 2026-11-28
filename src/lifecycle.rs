@@ -1,7 +1,9 @@
-//! Operator-initiated diskless retention and object collection.
+//! Diskless retention and object collection.
+mod policy;
 use crate::blob::Blob;
 use crate::branch::ROOT;
 use crate::catalog_db::{config, connect, database_error, prepare_schema};
+pub use policy::RetentionPolicy;
 use postgres::Client;
 use std::io;
 use uuid::Uuid;
@@ -152,8 +154,7 @@ fn owned_key(key: &str, owner: Uuid) -> bool {
 pub const PIN_OBJECTS: &str = "SELECT pg_advisory_lock_shared(1801545313, 2)";
 pub const UNPIN_OBJECTS: &str = "SELECT pg_advisory_unlock_shared(1801545313, 2)";
 
-pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
-    let mut client = catalog(url)?;
+fn object_store(client: &mut Client) -> io::Result<Blob> {
     let blobs = Blob::open()?;
     let identity: String = client
         .query_one(
@@ -167,6 +168,12 @@ pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
             "diskless catalog uses a different object store",
         ));
     }
+    Ok(blobs)
+}
+
+pub fn collect_objects(url: &str, min_age_secs: u32) -> io::Result<u64> {
+    let mut client = catalog(url)?;
+    let blobs = object_store(&mut client)?;
     // Serialize sweeps so concurrent collectors count each physical deletion once.
     client
         .query_one("SELECT pg_advisory_lock(1801545313,3)", &[])
