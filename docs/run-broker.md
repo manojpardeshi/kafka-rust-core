@@ -52,7 +52,28 @@ kbr maintain prod --topic orders --retention-ms 604800000 --retention-bytes 1073
 
 Each sweep runs on startup and then every 300 seconds by default. Set `--interval-seconds` to change it. Size counts stored Kafka batch bytes across the visible partition, including a child’s inherited prefix. Age uses the maximum record timestamp in each batch. A newer batch, or a legacy batch without an indexed timestamp, stops age-based deletion of the prefix. Both limits advance only at whole-batch boundaries. Other branches keep their own starts. After each sweep, the worker runs catalog-wide GC with a default one-hour grace period. Set `--gc-min-age-seconds` to change it. Restart the worker for a recreated branch.
 
-The diskless broker gathers and uploads its next object while it records the preceding one. Accepted batches in each packed object publish in one manifest transaction. Root commit-time checkpoints are sealed together. Reads of adjacent batches share a Blob range request and check each batch digest. Successful uploads populate the cache on the writing listener. `KAFKA_BLOB_CACHE_BYTES` controls the per-listener byte budget (default 64 MiB, zero disables caching).
+The diskless broker gathers and uploads its next object while it records the preceding one. Accepted batches in each packed object publish in one manifest transaction. Root commit-time checkpoints are sealed together. Reads of adjacent batches share a Blob range request and check each batch digest. A partition fetch can have four range GETs in flight and returns batches in Kafka offset order. Set `KAFKA_BLOB_READ_CONCURRENCY` to 1 for serial reads or to a value up to 16 for more overlap on cold storage. The limit applies to each fetch. Successful uploads populate the cache on the writing listener. `KAFKA_BLOB_CACHE_BYTES` controls the per-listener byte budget (default 64 MiB, zero disables caching).
+
+### Parallel Blob reads
+
+On `main`, a partition Fetch can read four Blob ranges concurrently by default. In three runs against a private Azure Blob container in Central US, a cold four-way reader returned the same 320 batches about four times faster than the serial reader in `v0.3.0-preview`. Each pair of readers fetched the same 40 objects. The probe checked offsets 0–319 and compared the complete response record bytes. The times include the HTTPS trip from the broker host to Central US.
+
+| Cold reader | Run 1 | Run 2 | Run 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Preview release, serial | 2,005 ms | 1,893 ms | 1,941 ms | 1,941 ms |
+| Four concurrent reads | 635 ms | 480 ms | 488 ms | 488 ms |
+
+To repeat it, use the preview binary for the writer and serial reader in the [benchmark setup](faq.md#reproduce-the-comparison). Start a third broker built from `main` against the same disposable catalog and container. The script creates a fresh topic for each run, so both readers start cold for its objects.
+
+```sh
+# In a separate terminal with the same storage settings
+KAFKA_BLOB_READ_CONCURRENCY=4 ./target/release/kafka-broker --diskless --listen 127.0.0.1:19103
+
+# With the preview reader on 19101 and the writer on 19102
+for run in 1 2 3; do
+  python tests/interop/fetch-wake.py 127.0.0.1:19101 127.0.0.1:19102 --packed-only --compare-reader 127.0.0.1:19103
+done
+```
 
 ### Consumer groups in diskless mode
 
