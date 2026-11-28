@@ -12,3 +12,5 @@
 !tests/interop/src/**
 !demo
 !demo/branch-demo.sh
+!demo/branch-playground.sh
+!demo/PlaygroundSeed.java

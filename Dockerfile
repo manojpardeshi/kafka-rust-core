@@ -8,6 +8,7 @@ FROM maven:3.9.11-eclipse-temurin-21 AS client
 WORKDIR /src
 COPY tests/interop/pom.xml ./
 COPY tests/interop/src ./src
+COPY demo/PlaygroundSeed.java ./src/main/java/interop/PlaygroundSeed.java
 RUN mvn -q -B compile org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DincludeScope=runtime
 
 FROM eclipse-temurin:21-jre-noble
@@ -15,6 +16,7 @@ COPY --from=broker /src/target/release/kafka-broker /src/target/release/kbr /usr
 COPY --from=client /src/target/classes /opt/interop/classes
 COPY --from=client /src/target/dependency /opt/interop/dependency
 COPY --chmod=755 demo/branch-demo.sh /usr/local/bin/branch-demo
+COPY --chmod=755 demo/branch-playground.sh /usr/local/bin/branch-playground
 ENV CLASSPATH=/opt/interop/classes:/opt/interop/dependency/*
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/branch-demo"]

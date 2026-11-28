@@ -1,0 +1,27 @@
+name: kafka-playground
+
+services:
+  postgres:
+    tmpfs: !reset []
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  azurite:
+    tmpfs: !reset []
+    volumes:
+      - blob-data:/data
+
+  demo:
+    entrypoint: ["/usr/local/bin/branch-playground"]
+    ports:
+      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:19092:19092"
+    healthcheck:
+      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/9092 && : > /dev/tcp/127.0.0.1/19092"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  postgres-data:
+  blob-data:
