@@ -1,12 +1,12 @@
 # kbr: Git branches for Kafka topics
 
-**Fork a Kafka topic like a Git branch, instantly, without copying data.** `kbr` is a Kafka-compatible broker written in Rust. It keeps record batches in Azure Blob Storage and their offsets in PostgreSQL, so a branch is only a few rows of metadata. Point any Kafka client at the branch: it reads the shared history, then writes its own records without touching production.
+Fork a Kafka topic at its current end or at a past commit time. The parent and branch can read the same first 42 records and then write different records at offset 42. Each keeps its own consumer-group offsets. Creating the branch copies zero payload bytes.
 
-> **Status: pre-release.** Single broker, plaintext connections, tested against the Azurite Blob emulator. Don't put production data in it yet. See [what works today](#what-works-today).
+**[Try the Docker demo](#quickstart) · [Download the preview binaries](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [How it works and FAQ](docs/faq.md) · [CI results](https://github.com/manojpardeshi/kbr/actions/workflows/headless-ci.yml?query=branch%3Amain)**
 
-![Design preview: production and a branch share offsets 0–41 of orders, then each writes a different record at offset 42.](docs/assets/branch-preview.gif)
+This preview branches topics written to Kbr, a single Rust broker with plaintext Kafka listeners. It stores record batches in Azure Blob Storage and tracks offsets in PostgreSQL. The published tests use Azurite, the Azure Blob emulator.
 
-*Design preview. A recording of a real terminal session will replace it.*
+![Terminal recording of the Compose demo. The parent and branch read shared offsets 0–41, then read different records at offset 42.](docs/assets/quickstart.gif)
 
 ## Why branch a topic?
 
@@ -32,80 +32,31 @@ branch  orders-0:  0  1  2  …  41 | 42' 43' …       the branch writes its ow
 
 ## Quickstart
 
-You need Rust 1.97 or later, Docker, the Azure CLI (only to create the emulator's container) and the command-line tools from an [Apache Kafka 4.x download](https://kafka.apache.org/downloads).
-
-**1. Start PostgreSQL and Azurite, the Azure Blob emulator.**
+Install Git and Docker with Compose, then run the demo from a fresh checkout.
 
 ```sh
-git clone https://github.com/manojpardeshi/kafka-rust-core.git
-cd kafka-rust-core
-docker compose -f tests/interop/diskless.compose.yml up --wait -d
-
-# The account key is Azurite's public development key.
-az storage container create --name kafka-slice \
-  --blob-endpoint http://127.0.0.1:21000/devstoreaccount1 \
-  --account-name devstoreaccount1 \
-  --account-key 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
+git clone https://github.com/manojpardeshi/kbr.git
+cd kbr
+docker compose up --build --exit-code-from demo --attach demo
 ```
 
-**2. Build and start the broker.** Run these exports in every terminal you use below.
+Compose starts PostgreSQL and Azurite, creates the Blob container, and builds the broker and demo client. The first run downloads images and compiles Rust inside Docker. One Linux ARM64 run took 82 seconds with cold build layers and the PostgreSQL and Azurite images already downloaded. A repeat with cached layers took 15 seconds. Image download times depend on your connection.
 
-```sh
-export KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_slice?sslmode=disable'
-export KAFKA_AZURE_USE_EMULATOR=true
-export KAFKA_AZURE_ENDPOINT=http://127.0.0.1:21000/devstoreaccount1
-export KAFKA_AZURE_CONTAINER=kafka-slice
+The demo writes 42 records, creates a writable branch, writes a different 43rd record to each listener, and checks both histories through the Kafka protocol. It then restarts both listeners, verifies both histories, deletes the branch, and checks that garbage collection removes its one exclusive object. Exit status zero means the offset and value checks passed. To remove the demo containers and their volumes, run `docker compose down -v` in this checkout.
 
-cargo build --release --locked --bins
-./target/release/kafka-broker --diskless --listen 127.0.0.1:9092
-```
-
-**3. Create a topic and write 42 records.**
-
-```sh
-kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create \
-  --topic orders --partitions 1 --replication-factor 1
-seq 1 42 | sed 's/^/order-/' | \
-  kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092 --topic orders
-```
-
-**4. Branch it and serve the branch on its own port.**
-
-```sh
-./target/release/kbr branch create incident-4521 --from prod --topic orders
-./target/release/kafka-broker --diskless --branch incident-4521 --listen 127.0.0.1:19092
-```
-
-**5. Write different records to each side and read both.**
-
-```sh
-echo order-from-prod   | kafka-console-producer.sh --bootstrap-server 127.0.0.1:9092  --topic orders
-echo order-from-branch | kafka-console-producer.sh --bootstrap-server 127.0.0.1:19092 --topic orders
-
-kafka-console-consumer.sh --bootstrap-server 127.0.0.1:9092  --topic orders --from-beginning --max-messages 43
-kafka-console-consumer.sh --bootstrap-server 127.0.0.1:19092 --topic orders --from-beginning --max-messages 43
-```
-
-Both consumers print `order-1` through `order-42`. The 43rd record differs.
-
-**6. Clean up.** Stop the branch broker, then:
-
-```sh
-./target/release/kbr branch delete incident-4521
-./target/release/kbr gc --min-age-seconds 0
-```
+To run the broker outside Docker, download the archive for your platform. Each archive contains `kafka-broker`, `kbr`, and the MIT license. Configure PostgreSQL and Blob storage before starting the diskless broker. [Preview downloads and checksums](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Configuration guide](docs/run-broker.md)
 
 ## Fork at a point in time
 
 Fork several topics at one past instant. Every partition is cut at the same moment.
 
 ```sh
-./target/release/kbr branch create before-deploy --from prod \
+kbr branch create before-deploy --from prod \
   --topic orders --topic payments --at 2026-11-27T18:00:00Z
 ```
 
 - The cut uses the time PostgreSQL committed each batch, not producer timestamps. A batch committed exactly at the cutoff is included.
-- It needs `track_commit_timestamp=on` in PostgreSQL. The Compose file above enables it.
+- It needs `track_commit_timestamp=on` in PostgreSQL. The demo enables it.
 - History starts when a topic is created, or when commit-time tracking is first enabled for an existing topic.
 
 ## Consumer groups on a branch
@@ -120,7 +71,7 @@ Keep your application's `group.id` and point `bootstrap.servers` at the branch.
 Branches must exist before the broker starts.
 
 ```sh
-./target/release/kafka-broker --diskless --listen 127.0.0.1:9092 \
+kafka-broker --diskless --listen 127.0.0.1:9092 \
   --branch-listener incident-4521,127.0.0.1:19092,127.0.0.1:19092 \
   --branch-listener before-deploy,127.0.0.1:19093,127.0.0.1:19093
 ```
@@ -150,7 +101,11 @@ Each listener reports its own address and cluster ID, so clients never mix branc
 | Operations | Retention by offset, scheduled time- and size-based retention with automatic garbage collection, token-protected admin endpoint on localhost | TLS, SASL, ACLs, multiple brokers |
 | Sources | Topics written to this broker | Mirroring an existing Kafka cluster (MSK, Confluent or self-hosted) |
 
-Branches share the stored records. A replay that sends email or charges cards still needs sandbox credentials for those systems.
+A replayed consumer can still send real emails or charge real cards. Point it at sandbox services before you start it on a branch.
+
+## Performance on the emulator
+
+An independent review measured **319 acknowledged Produce requests/s** with 32 producers on one broker backed by PostgreSQL and Azurite. The same review series saw about **10 ms median write latency** during a separate garbage-collection test. The workloads differ. Batch size and concurrency matter, and these numbers describe emulator runs. [Measurements and methodology](docs/faq.md) · [Reproduce the repository benchmark](tests/interop/README.md#repeat-the-produce-throughput-and-lifecycle-checks)
 
 ## Learn more
 
@@ -158,7 +113,7 @@ Branches share the stored records. A replay that sends email or charges cards st
 - [Test evidence and how to reproduce it](tests/interop/README.md)
 - [Roadmap](ROADMAP.md)
 
-Without `--diskless`, the broker runs a local-disk mode kept as a test reference. The three-node Raft cluster from v0.2.0 is archived under its [tag](https://github.com/manojpardeshi/kafka-rust-core/tree/v0.2.0).
+Without `--diskless`, the broker runs a local-disk mode kept as a test reference. The three-node Raft cluster from v0.2.0 is archived under its [tag](https://github.com/manojpardeshi/kbr/tree/v0.2.0).
 
 ## License
 

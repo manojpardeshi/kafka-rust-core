@@ -149,7 +149,13 @@ final class BranchInterop {
             checkOffsets(consumer, partitions, beginning, expectedEnd);
             consumeExpected(consumer, partitions, beginning, expectedEnd,
                     (topicPartition, offset) -> offset == FORK_END ? divergentRecord(topicPartition, branch)
-                            : KafkaInterop.record(topicPartition, offset), record -> {});
+                            : KafkaInterop.record(topicPartition, offset), record -> {
+                        if (record.offset() == FORK_END) {
+                            System.out.printf("BRANCH_RECORD %s %s[%d] offset %d = %s%n", branch,
+                                    record.topic(), record.partition(), record.offset(),
+                                    new String(record.value(), StandardCharsets.UTF_8));
+                        }
+                    });
             require(consumer.poll(Duration.ofSeconds(1)).isEmpty(),
                     "Fetch at " + endpoint + " returned records past end offset " + end);
         }

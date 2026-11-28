@@ -16,7 +16,7 @@ The harness starts a fresh PostgreSQL cluster and Azurite on loopback, captures 
 
 ## Diskless crash recovery
 
-Use a disposable database and Blob container. The backing services run independently of every broker process. This example uses Docker Compose and the Azure CLI. The key in the provisioning command is Azurite's public emulator key.
+Use a disposable database and Blob container. The backing services run independently of every broker process. The Compose fixture starts PostgreSQL and Azurite and creates the `kafka-slice` Blob container.
 
 ```sh
 docker compose -f tests/interop/diskless.compose.yml up --wait -d
@@ -24,8 +24,6 @@ export KAFKA_POSTGRES_URL='postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_s
 export KAFKA_AZURE_USE_EMULATOR=true
 export KAFKA_AZURE_ENDPOINT=http://127.0.0.1:21000/devstoreaccount1
 export KAFKA_AZURE_CONTAINER=kafka-slice
-az storage container create --name "$KAFKA_AZURE_CONTAINER" --blob-endpoint "$KAFKA_AZURE_ENDPOINT" \
-  --account-name devstoreaccount1 --account-key 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=='
 tests/interop/diskless-crash.sh
 ```
 
@@ -131,7 +129,7 @@ To reproduce the forwarded setup, start the remote broker with `--listen 127.0.0
 
 ## Three-broker failover
 
-The Raft broker, failover harness and commands are preserved in the [v0.2.0 interoperability guide](https://github.com/manojpardeshi/kafka-rust-core/blob/v0.2.0/tests/interop/README.md#three-broker-failover).
+The Raft broker, failover harness and commands are preserved in the [v0.2.0 interoperability guide](https://github.com/manojpardeshi/kbr/blob/v0.2.0/tests/interop/README.md#three-broker-failover).
 
 ## Writable branch interoperability
 
@@ -161,7 +159,7 @@ tests/interop/run.sh branch-audit "$root_endpoint,$child_endpoint" "$topic" "$ch
 
 ### M2 Pro branch acceptance
 
-The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https://github.com/manojpardeshi/kafka-rust-core/commit/874eaf28d32e4d3f7dfa321692966106327db9b9). On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 used two SSH forwards over Thunderbolt to reach the headless mini. PostgreSQL 17.12 (fsync on) and Azurite 3.35.0 stayed online through both broker kills.
+The binaries were built natively for `aarch64-apple-darwin` from [874eaf2](https://github.com/manojpardeshi/kbr/commit/874eaf28d32e4d3f7dfa321692966106327db9b9). On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 used two SSH forwards over Thunderbolt to reach the headless mini. PostgreSQL 17.12 (fsync on) and Azurite 3.35.0 stayed online through both broker kills.
 
 | Observation for topic `orders`, partition 0 | `prod` | `incident-4521` |
 | --- | --- | --- |
@@ -197,7 +195,7 @@ To measure copying while ingestion continues, the harness captures the Azurite a
 
 ### Headless M2 Pro point-in-time result
 
-The native arm64 broker and CLI were built from [3a39230](https://github.com/manojpardeshi/kafka-rust-core/commit/3a392303aac1a22fcf914300323850cbcbc754f4). Kafka Java 4.4.0 on a separate Mac connected over Thunderbolt SSH forwards. The mini ran PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0.
+The native arm64 broker and CLI were built from [3a39230](https://github.com/manojpardeshi/kbr/commit/3a392303aac1a22fcf914300323850cbcbc754f4). Kafka Java 4.4.0 on a separate Mac connected over Thunderbolt SSH forwards. The mini ran PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0.
 
 | November 27, 2026 (UTC) | What the client and database observed |
 | --- | --- |
@@ -223,7 +221,7 @@ The harness locks the selected root heads together, reads the database clock onc
 
 ### Headless M2 Pro multi-topic result
 
-On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 connected over Thunderbolt SSH forwards. The headless M2 Pro ran the native Rust binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and a dedicated Azurite 3.35.0 instance. The shared cutoff was **2026-11-27T17:53:35.416202Z**. [Native build](https://github.com/manojpardeshi/kafka-rust-core/commit/60b36904f17c178d6fd12ebec19f67b3577632a2)
+On November 27, 2026, a stock Kafka Java 4.4.0 client on JDK 21 connected over Thunderbolt SSH forwards. The headless M2 Pro ran the native Rust binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and a dedicated Azurite 3.35.0 instance. The shared cutoff was **2026-11-27T17:53:35.416202Z**. [Native build](https://github.com/manojpardeshi/kbr/commit/60b36904f17c178d6fd12ebec19f67b3577632a2)
 
 | Topic | Root end at cutoff | Inherited offsets | First child write | Final root end |
 | --- | ---: | --- | ---: | ---: |
@@ -247,7 +245,7 @@ Two stock Java producers write through separate root broker processes to partiti
 
 ### Headless M2 Pro multi-partition result
 
-The headless mini ran native arm64 binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0. Stock Kafka Java 4.4.0 clients on JDK 21 connected from a separate Mac over Thunderbolt SSH forwards. The common cutoff was **2026-11-27T21:28:39.809185Z**. [Native build and test source](https://github.com/manojpardeshi/kafka-rust-core/commit/ca6fc077a44dbf5eae5a36bd310f21907bf327bc)
+The headless mini ran native arm64 binaries, PostgreSQL 17.12 with commit timestamp tracking and fsync enabled, and Azurite 3.35.0. Stock Kafka Java 4.4.0 clients on JDK 21 connected from a separate Mac over Thunderbolt SSH forwards. The common cutoff was **2026-11-27T21:28:39.809185Z**. [Native build and test source](https://github.com/manojpardeshi/kbr/commit/ca6fc077a44dbf5eae5a36bd310f21907bf327bc)
 
 | Topic | Partition | Root end at cutoff | Records inherited | First child write | Final root end |
 | --- | ---: | ---: | --- | ---: | ---: |
@@ -273,7 +271,7 @@ Use `classic` or `consumer` to run one protocol. Set `KAFKA_GROUP_BIN_DIR` to th
 
 ### Headless M2 Pro restart result
 
-On November 27, 2026, the headless Apple M2 Pro ran the native release build, both Kafka endpoints, PostgreSQL 17.12, Azurite 3.35.0 and the stock Java 4.4.0 clients on Temurin 21. Within each protocol run, root and child used an identical group ID and topic name. [Tested source](https://github.com/manojpardeshi/kafka-rust-core/commit/c909cdcf639b7101bebba0f7d2dceaa610cf495a)
+On November 27, 2026, the headless Apple M2 Pro ran the native release build, both Kafka endpoints, PostgreSQL 17.12, Azurite 3.35.0 and the stock Java 4.4.0 clients on Temurin 21. Within each protocol run, root and child used an identical group ID and topic name. [Tested source](https://github.com/manojpardeshi/kbr/commit/c909cdcf639b7101bebba0f7d2dceaa610cf495a)
 
 | Stock client protocol | Parent resumed on partitions 0, 1 | Branch resumed on partitions 0, 1 |
 | --- | --- | --- |
