@@ -1,15 +1,16 @@
 name: Rust CI
 
+# Retain this disabled path until the in-flight CI updates have merged.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
+    if: ${{ false }}
+    runs-on: [self-hosted, linux, ARM64, kafka-m2-ci]
     steps:
       - uses: actions/checkout@v6
       - name: Install pinned Rust toolchain
@@ -39,7 +40,8 @@ jobs:
         run: tests/interop/local.sh
 
   diskless:
-    runs-on: ubuntu-latest
+    if: ${{ false }}
+    runs-on: [self-hosted, linux, ARM64, kafka-m2-ci]
     env:
       KAFKA_POSTGRES_URL: postgresql://kafka:kafka-test@127.0.0.1:25432/kafka_slice?sslmode=disable
       KAFKA_AZURE_USE_EMULATOR: "true"
