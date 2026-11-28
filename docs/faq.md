@@ -42,7 +42,7 @@ The same `v0.3.0-preview` binary, librdkafka 2.16.0 clients, and PostgreSQL 17.1
 | 16 | 256.8 | 1,331.7 | 61.56 / 70.21 | 12.20 / 14.21 |
 | 32 | 303.2 | 3,196.2 | 105.77 / 113.98 | 9.97 / 11.13 |
 
-**Fetch.** Each backend stored 320 one-record batches in 40 objects. A separate reader fetched the full range cold, then fetched it again with its cache populated. Each value below is a single observation. [Read workload](../tests/interop/fetch-wake.py)
+**Fetch in the preview release.** The released broker reads object ranges serially. For the four-way reader on `main`, see the [comparison on the same Azure objects](run-broker.md#parallel-blob-reads). Each backend stored 320 one-record batches in 40 objects. A separate reader fetched the full range cold, then fetched it again with its cache populated. Each value below is a single observation. [Read workload](../tests/interop/fetch-wake.py)
 
 | Reader | Azure Blob (ms) | Azurite (ms) |
 | --- | ---: | ---: |
