@@ -305,12 +305,10 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, 0, LOG_START, "source", epoch), auth=seeder_auth)
         delete_before(admin, topic, LOG_START)
         empty_heads = [(LOG_START, LOG_START), (0, 0)]
-        assert bounds(source, topic, auth=mirror_auth) == empty_heads
+        assert bounds(source, topic, auth=seeder_auth) == empty_heads
         if mirror_auth is not None:
             check_rejects_write(source, topic, kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED, auth=mirror_auth)
-            assert bounds(source, topic, auth=mirror_auth) == empty_heads
-            print(f"MIRROR_SOURCE_ACL principal={mirror_auth['sasl.username']} "
-                  "read=allowed produce=TOPIC_AUTHORIZATION_FAILED", flush=True)
+            assert bounds(source, topic, auth=seeder_auth) == empty_heads
         root = start_broker(binary, work, root_addr, "mirror-root")
         processes.append(root)
         # Initialize empty catalog rows so the fixture can lock one partition before importing data.
@@ -322,7 +320,7 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, LOG_START, PREFIX_END, "source", epoch), auth=seeder_auth)
         send(source, topic, fixture(1, 0, 2, "source", epoch), auth=seeder_auth)
         bootstrap_bounds = [(LOG_START, PREFIX_END), (0, 2)]
-        assert bounds(source, topic, auth=mirror_auth) == bootstrap_bounds
+        assert bounds(source, topic, auth=seeder_auth) == bootstrap_bounds
         prefix = [(LOG_START, PREFIX_END), (0, 0)]
         with catalog.block_publication(work, 1) as writer_is_blocked:
             first = launch(mirror_command, work, "mirror-first-bootstrap", mirror_env)
@@ -336,6 +334,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         assert catalog.heads() == prefix
         prefix_manifests = set(catalog.manifests().splitlines())
         assert prefix_manifests and all(row.startswith("0|") for row in prefix_manifests)
+        if mirror_auth is not None:
+            print(f"MIRROR_SOURCE_ACL principal={mirror_auth['sasl.username']} "
+                  "read=allowed produce=TOPIC_AUTHORIZATION_FAILED", flush=True)
         send(source, topic, fixture(0, PREFIX_END, FORK_END, "source", epoch), auth=seeder_auth)
         send(source, topic, fixture(1, 2, 6, "source", epoch), auth=seeder_auth)
         fork_bounds = [(LOG_START, FORK_END), (0, 6)]
@@ -343,7 +344,9 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         processes.append(resumed)
         wait_heads(catalog, resumed, fork_bounds)
         inherited = fixture(0, LOG_START, FORK_END, "source", epoch) + fixture(1, 0, 6, "source", epoch)
-        assert read(source, topic, fork_bounds, auth=mirror_auth) == inherited
+        # librdkafka's reference consumer uses a group coordinator even with manual
+        # assignment. Read snapshots as the seeder so the mirror needs only topic ACLs.
+        assert read(source, topic, fork_bounds, auth=seeder_auth) == inherited
         assert read(root_addr, topic, fork_bounds) == inherited
         root_manifests = catalog.manifests()
         assert prefix_manifests <= set(root_manifests.splitlines())
@@ -396,12 +399,12 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             send(child_addr, topic, suffix)
             children.append((branch, child_addr, suffix))
         upstream = fixture(0, FORK_END, FORK_END + 2, "source-after-fork", epoch)
-        assert bounds(source, topic, auth=mirror_auth) == bounds(root_addr, topic) == fork_bounds
+        assert bounds(source, topic, auth=seeder_auth) == bounds(root_addr, topic) == fork_bounds
         send(source, topic, upstream, auth=seeder_auth)
         followed = [(LOG_START, FORK_END + 2), (0, 6)]
         wait_heads(catalog, resumed, followed)
         split = FORK_END - LOG_START
-        assert read(source, topic, followed, auth=mirror_auth) == read(root_addr, topic, followed) == (
+        assert read(source, topic, followed, auth=seeder_auth) == read(root_addr, topic, followed) == (
             inherited[:split] + upstream + inherited[split:]
         )
         for branch, child_addr, suffix in children:
@@ -431,14 +434,14 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         retention_end = FORK_END + 6
         send(source, topic, fixture(0, FORK_END + 2, retention_end, "trimmed", epoch), auth=seeder_auth)
         delete_before(admin, topic, retention_end)
-        assert bounds(source, topic, auth=mirror_auth)[0] == (retention_end, retention_end)
+        assert bounds(source, topic, auth=seeder_auth)[0] == (retention_end, retention_end)
         expect_refusal("MIRROR_RETENTION_GAP", "source retention gap")
 
         admin.delete_topics([topic], request_timeout=TIMEOUT)[topic].result(TIMEOUT)
         until(lambda: topic not in admin.list_topics(timeout=TIMEOUT).topics, "source topic deletion")
         create(admin, topic)
         send(source, topic, fixture(0, 0, retention_end, "recreated", epoch), auth=seeder_auth)
-        assert bounds(source, topic, auth=mirror_auth)[0] == (0, retention_end)
+        assert bounds(source, topic, auth=seeder_auth)[0] == (0, retention_end)
         expect_refusal("MIRROR_SOURCE_RECREATED", "source cluster or topic ID changed")
     finally:
         for process in reversed(processes):

@@ -359,6 +359,20 @@ Run `tests/interop/runtime-review.sh` with a disposable PostgreSQL database and 
 
 The test issues 40 concurrent ten-second Fetch requests for an empty partition. In a native run, PostgreSQL recorded two transactions in a 1.5-second idle sampling window, including the statistics queries. A producer connected to a second process published one record. All 40 readers received it within 90 ms of the send. Ten subsequent reads of that record issued zero Blob GETs. The same fixture verifies that a single process advertises separate root and child Kafka endpoints and that a token-authenticated CLI can create and delete the branch without database credentials.
 
+## Stock Kafka mirror recovery
+
+Run the [mirror Compose demo](../../README.md#try-a-writable-fork-of-an-apache-kafka-topic) on a clean checkout. The source is Apache Kafka 4.4.0 with topic ACLs. The seeder writes known offsets, null and binary values, keys, duplicate headers and out-of-order CreateTime timestamps. Use the [test fixture](mirror.py) to see each comparison.
+
+The test begins with a nonzero retained start on partition 0. During bootstrap it holds the destination publication lock on partition 1 until partition 0 has committed. It kills the worker, appends on the source and starts a new worker against the same PostgreSQL catalog and Blob container. The following checkpoints came from the Linux ARM64 demo run. Each range is written as the inclusive start and exclusive end.
+
+| Phase | Partition 0 | Partition 1 |
+| --- | --- | --- |
+| Source backlog at interruption | [4, 8) | [0, 2) |
+| Durable mirror at interruption | [4, 8) | [0, 0) |
+| Recovered mirror after new source writes | [4, 16) | [0, 6) |
+
+The stock source denied Produce to the mirror principal. All 18 recovered records matched the source. With the worker polling and source writes quiet during the measurement, two writable forks added zero child manifest rows and issued zero Blob requests. After upstream writes resumed, the mirror and both children served three different records at offset 16. The fixture also checks that a retention gap or a recreated source topic stops ingestion without advancing the mirror.
+
 ## Repeat the produce throughput and lifecycle checks
 
 Run these against disposable PostgreSQL and Blob services with release binaries and the Python client environment above.
