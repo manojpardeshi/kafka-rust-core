@@ -12,6 +12,12 @@ Creating a branch while producers are writing requires a precise answer to “wh
 
 The current broker branches topics written to kbr. Its Blob adapter supports Azure Blob Storage. The preview has completed produce and fetch benchmarks against a live Central US container, and its CI suite uses Azurite. Production qualification on Azure, S3/MinIO and GCS support, and ingestion from an existing Kafka cluster are roadmap items. [Run the diskless broker](run-broker.md#run-the-diskless-development-slice) · [Roadmap](../ROADMAP.md)
 
+## What’s next?
+
+The next demo will mirror one topic from a stock Apache Kafka container using read-only source credentials, then fork it while upstream producers keep writing. The launch plan also covers TLS with SASL/SCRAM for Java and librdkafka, managed identity for Azure Blob, Prometheus metrics, and a same-region Azure benchmark. The static Linux downloads already ship with checksums. [One-week launch plan and acceptance tests](../ROADMAP.md#one-week-launch-plan)
+
+**After the launch milestone**, the roadmap includes multiple diskless brokers, Kafka transactions and Jepsen-style fault testing. The current preview runs a single broker. Its published crash tests cover process loss and restart with PostgreSQL and Blob storage available. [Crash-test scope](../tests/interop/README.md#diskless-crash-recovery)
+
 ## How is this different from MirrorMaker 2?
 
 MirrorMaker 2 continuously copies selected topics between Kafka clusters and can emit consumer offset checkpoints. A kbr fork takes a cut of data already in kbr's store. The child reads the existing objects below that cut, can append immediately and keeps its own consumer positions. A later root append stays on the root. Replicating source data into a separate system and creating more branches once the data is there are two distinct costs. [Apache Kafka mirroring guide](https://kafka.apache.org/41/operations/geo-replication-cross-cluster-data-mirroring/) · [Branch and group behavior](../tests/interop/README.md#branch-isolated-consumer-groups)

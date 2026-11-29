@@ -1,22 +1,46 @@
 # Roadmap: writable branches for Kafka
 
-The v0.3.0 preview lets a developer replay records already written to Kbr on a writable branch. The next milestone brings existing Kafka topics into Kbr through a read-only source connection so teams can try branching before moving their producers.
+The next milestone lets a team try writable branches on its existing Kafka data. Its producers keep writing to Apache Kafka. Kbr follows a selected topic, and developers point their clients at a writable fork of the mirrored records.
 
-## What we can build on
+## One-week launch plan
 
-The diskless slice on `main` already stores checksummed, immutable batches in Azurite and publishes partition offsets and idempotent producer state through PostgreSQL. Its two process-crash tests are the regression baseline for every branch operation. The three-voter Raft broker is archived at the v0.2.0 tag. New product work goes into the diskless path. Existing release tags keep their published behavior. [Crash-recovery results](tests/interop/README.md#diskless-crash-recovery)
+The days below are targets. For each milestone, share the PR or release, tested commit, reproduction command and results when it lands. Record any acceptance check that is still open.
+
+### 1. Mirror one existing Kafka topic · days 1–2
+
+A separate prototype has already resumed a two-partition mirror after interruption and created a writable fork. Bring that slice onto current `main`, including a catalog upgrade test for existing preview data. Keep the first demo scoped to fixed partitions, delete retention and contiguous, nontransactional batches.
+
+**Acceptance.** From a fresh clone, run a Compose demo with a pinned stock Apache Kafka 4.x container. Write keyed records with values, timestamps and ordered headers using a separate producer. Show that the mirror’s source credential can read the topic and is denied a Produce request. Kill the mirror partway through bootstrap, append more source records and restart it. Compare the source and mirrored partition offsets, keys, values, headers and timestamps. Fork while the mirror continues following the source. Read the shared prefix and then distinct values at the same next offset on the mirror and the child. Capture the object-store trace showing zero payload copies during fork creation.
+
+### 2. Authenticate Kafka clients and use managed identity for Blob · days 3–4
+
+Add a TLS listener with SASL/SCRAM authentication. Keep plaintext as the default for local demos and keep the Azurite fixture working.
+
+**Acceptance.** The stock Java client and librdkafka each produce and fetch over `SASL_SSL` with the same documented SCRAM mechanism and certificate hostname verification. Check that an incorrect password and an untrusted server certificate both fail. On Azure, run the broker with a managed identity granted Blob data access scoped to the benchmark container. Produce, restart the broker and fetch the records with the storage account key absent from the configuration. Document the client settings and identity setup.
+
+### 3. Expose Prometheus metrics · day 5
+
+**Acceptance.** Scrape `/metrics` before and after a workload that produces, fetches, forks, deletes a branch and runs garbage collection. Provide request counters for produce and fetch rates, latency histograms for both request types, timing histograms for Blob and PostgreSQL operations, and counters for fork and GC activity. Show that observations advance for the operations exercised. Use bounded labels. Document each metric’s name, type, unit and labels, plus example queries for request rates and latency percentiles.
+
+### 4. Benchmark inside one Azure region · day 6
+
+**Acceptance.** Run the broker and benchmark client on an Azure VM, using a Blob container and Azure Database for PostgreSQL in the same region. Publish acknowledged records/s and client-side p50 and p99 latency from enqueue to acknowledgment. Report the sample count and per-run results for at least three repetitions. Record the region, VM and database sizes, storage tier, commit, producer settings, record size, partition count and repetitions. Check the returned offsets and publish the raw output with a script that reproduces the workload and instructions to remove the resources. Keep the earlier measurements labeled with their HTTPS round trip from the external host to Central US. [Existing workloads and measurements](docs/faq.md#azure-blob-and-azurite-benchmark)
+
+### 5. Verify release downloads · day 7
+
+The preview already ships static musl binaries for Linux x86-64 and ARM64. GitHub Actions publishes the archives and `SHA256SUMS` to the release. Both binaries passed smoke tests on Ubuntu 22.04, Debian 12, Rocky Linux 9 and Amazon Linux 2023. **Direct RHEL 9 verification remains open.** [Release downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)
+
+**Acceptance.** Download the launch candidate from its public release page and verify its checksums. Produce, fork, read divergent records and restart using the published binaries on Ubuntu 22.04, Debian 12 and RHEL 9. Record the OS and architecture for each run and identify emulated runs. Confirm that the release workflow attached the candidate archives and matching checksum manifest automatically.
+
+### If time permits · 24-hour soak
+
+Continuously produce and consume while a second workload creates and deletes branches and runs GC. Check consumed offsets and values against acknowledged writes, including the prefixes pinned by live branches. Publish the full duration, workload, error counts, latency and storage trends, and any mismatches or interruptions alongside the reproduction command.
 
 ## v0.3.0 — branch and replay
 
-Use one Rust broker, PostgreSQL and the existing Azurite adapter for the first demo. Ship `kbr branch create|list|reset|delete` (create and delete are on `main`), a Kafka endpoint per branch (on `main`, including several branches per broker process), idempotent writes, consumer groups, and mirror mode. Deliver the work in this order.
+The preview already supports current-head and historical forks across root topics and partitions, including empty partitions. Consumer groups resume independently on each branch. The Compose quickstart verifies distinct writes at offset 42 after restart and collects the branch-only object after deletion. These tests and the two diskless crash windows remain regression checks throughout the week. [Fork and group evidence](tests/interop/README.md#branch-isolated-consumer-groups) · [Crash recovery](tests/interop/README.md#diskless-crash-recovery) · [Quickstart](README.md#quickstart)
 
-| Checkpoint | Implementation | Acceptance gate |
-| --- | --- | --- |
-| 1. Fork one writable topic **(verified on main)** | `kbr branch create` pins a root topic ID and its exclusive head in one PostgreSQL transaction. Each listener advertises its own address and has stable cluster and topic IDs. | Both clients read the same offsets 0–41 and different records at 42 after SIGKILL and restart. The fork made zero object-store requests. [Acceptance evidence](tests/interop/README.md#m2-pro-branch-acceptance) |
-| 2. Fork a retained point in time **(multi-partition root topics verified)** | One `--at` resolves each selected partition’s exclusive end from PostgreSQL publication times. The fork publishes all mappings atomically. | Two producers wrote to separate partitions of one topic. The branch inherited the correct prefixes across five partitions of two topics, including two empty partitions, with zero payload bytes copied. Whole-mirror selection, sparse mirrored offsets and mirror lag remain release gates. [Active-writer measurements](tests/interop/README.md#headless-m2-pro-multi-partition-result) |
-| 3. Isolate client state and lifecycle **(group isolation verified)** | Diskless branches have independent classic and KIP-848 consumer groups, committed offsets and producer sessions. Current-head forks snapshot group offsets. Branch deletion, offset retention, scheduled age and size limits, and automatic garbage collection are implemented. Historical group checkpoints and reset remain planned. | The same group rebalanced on the parent and resumed at distinct positions on parent and child after SIGKILL. The remaining gate exercises reset with active clients and verifies historical group checkpoints. [Group restart evidence](tests/interop/README.md#branch-isolated-consumer-groups) |
-| 4. Mirror an existing Kafka cluster | Read selected topics with a source credential restricted to reads. Bootstrap from an available offset, then incrementally follow the source. Persist source topic IDs, per-partition positions and object manifests atomically. Preserve Kafka offsets, gaps, keys, values, headers and timestamps. Expose ingestion progress and retention limits. | Interrupt bootstrap and resume. Compare source and mirror records at original offsets and fork two independent branches. Handle source truncation, retention gaps and topic recreation explicitly. Demonstrate the workflow against stock Kafka before claiming a managed service is qualified. |
-| 5. Reproduce the writable-fork demo | Docker Compose provisions PostgreSQL and Azurite and runs the Rust broker and stock Kafka Java client from a fresh checkout. | Both endpoints read offsets 0–41, persist distinct values at 42 across a forced restart, and reclaim the branch-only object after deletion. [Quickstart and terminal recording](README.md#quickstart) · [Demo driver](demo/branch-demo.sh) |
+After the first mirror demo, extend coverage to two independent children of a mirror, whole-mirror historical selection, sparse offsets and lag reporting. Exercise truncation, retention gaps and topic recreation before widening the supported source configurations. Branch listing, reset with active clients and historical consumer-group checkpoints also remain on the backlog.
 
 ### Snapshot and retention rules
 
@@ -27,12 +51,12 @@ Use one Rust broker, PostgreSQL and the existing Azurite adapter for the first d
 
 ## Launch evidence
 
-Measure fork time against two independent variables: retained payload bytes at fixed partition count, and partition count at fixed payload size. Publish p50/p99, object request counts, metadata writes, hardware, backend and dataset generation. Include mirror bootstrap time and ongoing storage cost separately. Fork metadata can scale with partition count even when no payload bytes move. Use a size or latency in a Show HN title only after the public benchmark reproduces it. Pair the demo with a technical write-up on the offset boundary and object-store trace.
+A follow-up fork benchmark will vary two inputs independently, retained payload bytes at fixed partition count, and partition count at fixed payload size. Publish p50/p99, object request counts, metadata writes, hardware, backend and dataset generation. Include mirror bootstrap time and ongoing storage cost separately. Fork metadata can scale with partition count even when no payload bytes move. Use a size or latency in a Show HN title only after the public benchmark reproduces it. Pair the demo with a technical write-up on the offset boundary and object-store trace.
 
 ## v0.4.0 and beyond
 
 - **Masked branches first.** Add schema registration, field-level read policies, restricted credentials and audit records. Test that protected fields cannot escape through raw fetch, caches, fallback decoding or direct blob access. Fail closed for unrecognized schemas. Masking governs what authorized branch readers see; the underlying source objects still contain the originals.
 - **Developer workflows.** Add branch diffs, PR/agent sandbox automation and an optional MCP `create_branch` tool after the CLI and authorization model are proven. Evaluate point-in-time restore through explicit promotion with writer fencing and rollback. Replaying selected records into another stream is an explicit write operation. Stream merging is outside the plan.
-- **Compatibility and operations.** Qualify real Azure Blob and native S3/MinIO, then GCS. Expand stock-client coverage, compression, TLS, SASL, ACLs and metrics. Require tenant authorization and a governed data-access policy before recommending production-to-dev mirroring. Keep seeded fault tests and publish isolation histories.
+- **Compatibility and operations.** Qualify real Azure Blob and native S3/MinIO, then GCS. Extend client and codec coverage and add tenant and branch-level ACLs. Require tenant authorization and a governed data-access policy before recommending production-to-dev mirroring. Build on the crash tests with Jepsen-style fault testing and publish the observed isolation histories.
 - **Later broker features.** Multiple diskless brokers, Kafka Streams transactions, share groups and compaction follow reliable branch isolation and retention. Compaction must respect all pinned history. The tagged disk-backed cluster continues to serve as a reference.
 - **Licensing.** Keep the MIT license and Manoj Pardeshi’s copyright notice in source distributions and installed binaries. CI compares the embedded notice in each executable with the repository's license.
