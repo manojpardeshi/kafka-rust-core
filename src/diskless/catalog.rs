@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 use crate::broker::{MAX_PARTITIONS, Topic, valid_name};
 
+#[path = "mirror_catalog.rs"]
+mod mirror_catalog;
 #[path = "publication.rs"]
 mod publication;
 
@@ -120,10 +122,18 @@ struct Head<'a> {
     id: Uuid,
     start: i64,
     end: i64,
+    source_topic: Option<Uuid>,
     child_partition: Option<&'a ChildPartition>,
 }
 
 impl Head<'_> {
+    fn ensure_writable(&self) -> Result<(), i16> {
+        if self.source_topic.is_some() {
+            return Err(ResponseError::PolicyViolation.code());
+        }
+        Ok(())
+    }
+
     // Each child partition has its own immutable parent prefix and local suffix.
     fn source_at(&self, offset: i64) -> (&'static str, Uuid, i64) {
         match self.child_partition {
@@ -393,7 +403,7 @@ impl Catalog {
                 .ok_or(UNKNOWN_PARTITION)?;
             let row = client.query_opt(
                 &format!(
-                    "SELECT p.id, p.next_offset,p.start_offset FROM kafka_diskless.branch_partitions p
+                    "SELECT p.id, p.next_offset,p.start_offset,NULL::uuid FROM kafka_diskless.branch_partitions p
                      WHERE p.id = $1{suffix}"
                 ),
                 &[&p.id],
@@ -402,7 +412,7 @@ impl Catalog {
         } else {
             let row = client.query_opt(
                 &format!(
-                    "SELECT p.id, p.next_offset,p.start_offset FROM kafka_diskless.root_partitions p
+                    "SELECT p.id, p.next_offset,p.start_offset,t.source_topic_id FROM kafka_diskless.root_partitions p
                      JOIN kafka_diskless.topics t ON t.id = p.topic_id
                      WHERE t.name = $1 AND p.partition_index = $2{suffix}"
                 ),
@@ -415,6 +425,7 @@ impl Catalog {
             id: row.get(0),
             end: row.get(1),
             start: row.get(2),
+            source_topic: row.get(3),
             child_partition,
         })
     }
@@ -436,6 +447,11 @@ impl Catalog {
         Ok(self
             .head(&mut *self.connection()?, name, partition, false)?
             .end)
+    }
+
+    pub(super) fn check_writable(&self, name: &str, partition: i32) -> Result<(), i16> {
+        self.head(&mut *self.connection()?, name, partition, false)?
+            .ensure_writable()
     }
 
     pub(super) fn timestamp_candidate(

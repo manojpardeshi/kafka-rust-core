@@ -50,7 +50,56 @@ pub mod catalog_db {
         include_str!("diskless/notifications.sql"),
         include_str!("diskless/offset_metadata.sql"),
         include_str!("diskless/notify_heads.sql"),
+        include_str!("diskless/mirror.sql"),
     ];
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires an empty PostgreSQL test database"]
+    fn upgrades_preview_catalog_with_existing_manifest() {
+        let url = std::env::var("KAFKA_DISKLESS_TEST_DATABASE_URL").unwrap();
+        let mut client = connect(&config(&url).unwrap()).unwrap();
+        let mut tx = client.transaction().unwrap();
+        assert!(
+            tx.query_one("SELECT to_regnamespace('kafka_diskless') IS NULL", &[])
+                .unwrap()
+                .get::<_, bool>(0)
+        );
+        for ddl in &MIGRATIONS[..10] {
+            tx.batch_execute(ddl).unwrap();
+        }
+        tx.batch_execute("CREATE TABLE kafka_diskless.schema_version (
+                singleton boolean PRIMARY KEY CHECK (singleton), version integer NOT NULL);
+            INSERT INTO kafka_diskless.schema_version VALUES (true,10);
+            INSERT INTO kafka_diskless.cluster VALUES (true,1,gen_random_uuid(),'upgrade-test');
+            INSERT INTO kafka_diskless.topics(id,name) VALUES (gen_random_uuid(),'orders');
+            INSERT INTO kafka_diskless.root_partitions(id,topic_id,partition_index,next_offset)
+                SELECT gen_random_uuid(),id,0,1 FROM kafka_diskless.topics;
+            INSERT INTO kafka_diskless.batches(partition_id,base_offset,record_count,object_key,digest,size_bytes)
+                SELECT id,0,1,'existing-payload',decode(repeat('ab',32),'hex'),64 FROM kafka_diskless.root_partitions;").unwrap();
+        let notify_sql =
+            "SELECT pg_get_functiondef('kafka_diskless.notify_fetchers()'::regprocedure)";
+        let before: String = tx.query_one(notify_sql, &[]).unwrap().get(0);
+        prepare_schema(&mut tx).unwrap();
+        assert!(schema_current(&mut tx).unwrap());
+        assert_eq!(
+            tx.query_one(notify_sql, &[]).unwrap().get::<_, String>(0),
+            before
+        );
+        let row = tx
+            .query_one(
+                "SELECT p.next_offset,b.object_key FROM kafka_diskless.topics t
+            JOIN kafka_diskless.root_partitions p ON p.topic_id=t.id
+            JOIN kafka_diskless.batches b ON b.partition_id=p.id
+            WHERE t.name='orders' AND t.source_topic_id IS NULL AND t.source_cluster_id IS NULL
+                AND b.source_leader_epoch IS NULL AND b.base_offset=0",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 1);
+        assert_eq!(row.get::<_, &str>(1), "existing-payload");
+        tx.rollback().unwrap();
+    }
+
     fn recorded_version(tx: &mut Transaction<'_>) -> io::Result<Option<i32>> {
         let present: bool = tx
             .query_one(

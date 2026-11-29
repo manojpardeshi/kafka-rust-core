@@ -2,6 +2,7 @@ mod broker;
 mod diskless;
 mod endpoint;
 mod groups;
+mod mirror;
 mod protocol;
 mod storage;
 mod wake;
@@ -47,7 +48,8 @@ impl Settings {
             }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       kafka-broker --license"
+                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license",
+                    mirror::USAGE
                 );
                 return Ok(None);
             }
@@ -93,6 +95,10 @@ impl Settings {
 }
 
 fn main() -> io::Result<()> {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("mirror") {
+        return mirror::run(args);
+    }
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };

@@ -74,6 +74,9 @@ rm -- "$work/postgres-password"
 PGPASSWORD=kafka-test "$postgres_bin/createdb" -h 127.0.0.1 -p 15432 -U kafka kafka_slice
 PGPASSWORD=kafka-test "$postgres_bin/createdb" -h 127.0.0.1 -p 15432 -U kafka catalog_test
 
+stage 'Upgrade the populated preview catalog to mirror support'
+cargo test --locked --lib upgrades_preview_catalog_with_existing_manifest -- --ignored
+
 npm install --prefix "$work/npm" --ignore-scripts --no-audit --no-fund \
   azurite@3.35.0 @azure/storage-blob@12.28.0
 mkdir "$work/blob"
