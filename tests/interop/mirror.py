@@ -65,7 +65,7 @@ def allow_mirror_reads(admin, topic, auth):
     acls = [
         AclBinding(ResourceType.TOPIC, topic, ResourcePatternType.LITERAL,
                    principal, "*", operation, AclPermissionType.ALLOW)
-        for operation in (AclOperation.READ, AclOperation.DESCRIBE)
+        for operation in (AclOperation.READ, AclOperation.DESCRIBE, AclOperation.DESCRIBE_CONFIGS)
     ]
     for future in admin.create_acls(acls, request_timeout=TIMEOUT).values():
         future.result(TIMEOUT)
@@ -361,20 +361,18 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
               f"killed_heads={prefix} recovered_heads={fork_bounds} "
               f"matched_records={len(inherited)} root_produce=POLICY_VIOLATION", flush=True)
 
-        # No active Kafka reads or uploads during the access log measurement.
-        resumed.send_signal(signal.SIGSTOP)
-        try:
-            before = trace.read_bytes()
-            assert before.startswith(initial_trace), "Azurite access log rotated during the run"
-            access = before[len(initial_trace):]
-            assert b'"PUT ' in access and b'"GET ' in access, "Azurite did not log this run's PUT and GET"
-            for branch, _ in forks:
-                assert catalog.branch_partitions(branch) == ""
-                command = [kbr, "branch", "create", branch, "--from", "prod", "--topic", topic]
-                print(subprocess.check_output(command, text=True, timeout=TIMEOUT).strip(), flush=True)
-            after = trace.read_bytes()
-        finally:
-            resumed.send_signal(signal.SIGCONT)
+        # Keep the mirror polling the quiescent source during the access-log measurement.
+        assert resumed.poll() is None
+        before = trace.read_bytes()
+        assert before.startswith(initial_trace), "Azurite access log rotated during the run"
+        access = before[len(initial_trace):]
+        assert b'"PUT ' in access and b'"GET ' in access, "Azurite did not log this run's PUT and GET"
+        for branch, _ in forks:
+            assert catalog.branch_partitions(branch) == ""
+            command = [kbr, "branch", "create", branch, "--from", "prod", "--topic", topic]
+            print(subprocess.check_output(command, text=True, timeout=TIMEOUT).strip(), flush=True)
+        after = trace.read_bytes()
+        assert resumed.poll() is None
         (work / "trace-before.log").write_bytes(before)
         (work / "trace-after.log").write_bytes(after)
         assert before == after, f"Azurite access log changed by {len(after) - len(before)} bytes"
