@@ -65,6 +65,17 @@ kcat -C -b 127.0.0.1:19092 -t orders -p 0 -o 42 -c 1
 
 Stop with `docker compose -f compose.yaml -f compose.playground.yaml down`. The next start reuses the playground's volumes. Add `--volumes` to the stop command to discard the playground and start over at offset 42.
 
+### Try a writable fork of an Apache Kafka topic
+
+From a source checkout, this demo starts a stock Apache Kafka 4.4.0 container alongside Kbr, PostgreSQL and Azurite. A seeder creates the topic and writes the test records. The mirror runs as a different Kafka principal with read-only access to that topic.
+
+```sh
+docker compose -f compose.yaml -f compose.mirror.yaml up --build --exit-code-from demo --attach demo
+docker compose -f compose.yaml -f compose.mirror.yaml down -v
+```
+
+The demo interrupts ingestion, restarts the worker and compares offsets, keys, values, ordered headers and timestamps. A writable child shares the mirrored prefix and can write a different record at the same next offset while the mirror follows the source. The demo checks Azurite's request log during the fork. Mirror mode is available in source builds after `v0.3.0-preview`. [Worker setup and supported topics](docs/run-broker.md#mirror-a-topic-from-apache-kafka)
+
 ## Fork at a point in time
 
 Fork several topics at one past instant. Every partition is cut at the same moment.
@@ -118,7 +129,7 @@ Each listener reports its own address and cluster ID, so clients never mix branc
 | Branches | Current end or past instant, many topics at once, isolated consumer groups, deletion | `branch list`, `branch reset`, branches of branches |
 | Storage | PostgreSQL and Azure Blob Storage. Produce and fetch benchmarked against live Azure and Azurite. | Production qualification on Azure, S3 and GCS backends |
 | Operations | Retention by offset, scheduled time- and size-based retention with automatic garbage collection, token-protected admin endpoint on localhost | TLS, SASL, ACLs, multiple brokers |
-| Sources | Topics written to this broker | Mirroring an existing Kafka cluster (MSK, Confluent or self-hosted) |
+| Sources | Topics written to Kbr, plus one delete-retained Apache Kafka topic per mirror worker in source builds | Compacted or transactional source topics, source TLS and managed-service qualification |
 
 A replayed consumer can still send real emails or charge real cards. Point it at sandbox services before you start it on a branch.
 

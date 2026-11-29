@@ -20,6 +20,30 @@ Before upgrading an existing diskless catalog, stop older brokers and CLI proces
 
 The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Run `kbr gc` to reclaim unreachable payloads after the grace period. Use a private PostgreSQL connection for this slice. Transactions and production Azure qualification are later release gates.
 
+### Mirror a topic from Apache Kafka
+
+Build the binaries from current source. Give the worker the same PostgreSQL and Blob settings as the destination broker. On the source Kafka cluster, grant its principal `Read`, `Describe` and `DescribeConfigs` for the selected topic. A separate source producer needs write access. The worker reads partitions directly and stores its positions in PostgreSQL.
+
+```sh
+# Start the worker against an existing source topic.
+kafka-broker mirror --source "$APACHE_BOOTSTRAP" --topic orders
+
+# In another terminal, serve the mirrored topic to consumers.
+kafka-broker --diskless --listen 127.0.0.1:19092
+
+# Fork the currently published prefix and serve its writable child.
+kbr branch create replay --from prod --topic orders
+kafka-broker --diskless --branch replay --listen 127.0.0.1:29092
+```
+
+For an isolated Kafka listener configured for `SASL_PLAINTEXT` and the PLAIN mechanism, supply `KBR_MIRROR_SASL_USERNAME` and `KBR_MIRROR_SASL_PASSWORD` in the worker’s environment. This mode sends the credentials over an unencrypted connection. The Compose demo uses a private Docker network and disposable credentials. Omitting both variables selects ordinary Kafka plaintext. [Run the mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
+
+The first run binds the topic name to its source cluster and topic IDs, then starts each partition at its earliest available batch boundary. The worker publishes complete immutable batches and their next offsets together. Logs give the exclusive next offset for each partition. After stopping or killing the worker, rerun the same command against the same catalog to resume. While it is stopped, existing forks and previously published data remain available.
+
+Clients can consume the mirrored root and write to its children. A current-head fork captures the last locally published offset in each partition. Historical forks use PostgreSQL publication time. Source offsets and producer timestamps survive ingestion.
+
+The worker supports a fixed partition set, `cleanup.policy=delete` and contiguous, nontransactional magic-2 batches. It stops on a retention gap, topic recreation, detected divergence, or a transactional or control batch. After permanent loss of unread source history, use a fresh mirror catalog to bootstrap from the new retained prefix. Test managed Kafka services separately before relying on them.
+
 ### Serve several branches and administer the catalog
 
 For an existing branch named `replay`, start both Kafka listeners in one broker process. Repeat `--branch-listener NAME,BIND,ADVERTISE` for other existing branches. Each listener advertises its own Kafka endpoint and cluster identity.

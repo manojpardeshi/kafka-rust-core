@@ -1,0 +1,487 @@
+#!/usr/bin/env python3
+"""Exercise mirror recovery and writable forks against a stock Apache Kafka source."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+import confluent_kafka as kafka
+from confluent_kafka.admin import (
+    AclBinding, AclOperation, AclPermissionType, AdminClient, NewTopic, ResourcePatternType, ResourceType,
+)
+
+from librdkafka import start_broker
+
+
+TIMEOUT = 30
+PARTITIONS = (0, 1)
+LOG_START = 4
+PREFIX_END = 8
+FORK_END = 16
+SEEDER_USERNAME = "KBR_MIRROR_SEEDER_USERNAME"
+SEEDER_PASSWORD = "KBR_MIRROR_SEEDER_PASSWORD"
+MIRROR_USERNAME = "KBR_MIRROR_SASL_USERNAME"
+MIRROR_PASSWORD = "KBR_MIRROR_SASL_PASSWORD"
+
+
+def until(check, description):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for {description}")
+
+
+def config(endpoint, auth=None):
+    return {"bootstrap.servers": endpoint, "allow.auto.create.topics": False, **(auth or {})}
+
+
+def source_auth(parser, username_variable, password_variable):
+    username, password = os.getenv(username_variable), os.getenv(password_variable)
+    if username is None and password is None:
+        return None
+    if not username or not password:
+        parser.error(f"set both {username_variable} and {password_variable}")
+    return {
+        "security.protocol": "SASL_PLAINTEXT",
+        "sasl.mechanism": "PLAIN",
+        "sasl.username": username,
+        "sasl.password": password,
+    }
+
+
+def allow_mirror_reads(admin, topic, auth):
+    if auth is None:
+        return
+    principal = f"User:{auth['sasl.username']}"
+    acls = [
+        AclBinding(ResourceType.TOPIC, topic, ResourcePatternType.LITERAL,
+                   principal, "*", operation, AclPermissionType.ALLOW)
+        for operation in (AclOperation.READ, AclOperation.DESCRIBE)
+    ]
+    for future in admin.create_acls(acls, request_timeout=TIMEOUT).values():
+        future.result(TIMEOUT)
+
+
+def create(admin, topic):
+    [future] = admin.create_topics(
+        [NewTopic(topic, len(PARTITIONS), 1, config={"cleanup.policy": "delete"})],
+        request_timeout=TIMEOUT,
+    ).values()
+    future.result(TIMEOUT)
+
+
+def delete_before(admin, topic, offset):
+    [future] = admin.delete_records([kafka.TopicPartition(topic, 0, offset)]).values()
+    assert future.result(TIMEOUT).low_watermark == offset
+
+
+def send(endpoint, topic, records, *, auth=None):
+    producer = kafka.Producer({
+        **config(endpoint, auth),
+        "enable.idempotence": False,
+        "compression.codec": "gzip",
+        "batch.num.messages": 2,
+        "max.in.flight.requests.per.connection": 1,
+        "message.timeout.ms": 10000,
+    })
+    assert producer.list_topics(topic=topic, timeout=TIMEOUT).topics[topic].error is None
+    results = []
+    for start in range(0, len(records), 2):
+        for partition, offset, timestamp, key, value, headers in records[start:start + 2]:
+            def delivered(error, message, expected=(partition, offset)):
+                results.append((expected, error, message.partition(), message.offset()))
+
+            producer.produce(topic, partition=partition, timestamp=timestamp, key=key, value=value,
+                             headers=headers, on_delivery=delivered)
+        assert producer.flush(TIMEOUT) == 0
+    assert len(results) == len(records), results
+    for expected, error, partition, offset in results:
+        assert error is None and (partition, offset) == expected, (expected, error, partition, offset)
+
+
+def fixture(partition, start, end, label, epoch):
+    return [
+        (
+            partition, offset, epoch - (offset % 3) * 1000,
+            None if offset % 4 == 0 else f"{label}-key-{partition}-{offset}".encode(),
+            None if offset % 4 == 1 else f"{label}-value-{partition}-{offset}".encode(),
+            [("fixture", label.encode()), ("fixture", None), ("binary", b"\x00\xff"),
+             ("empty", b"")],
+        )
+        for offset in range(start, end)
+    ]
+
+
+def consumer_for(endpoint, auth):
+    return kafka.Consumer({
+        **config(endpoint, auth),
+        "group.id": f"mirror-proof-{uuid.uuid4().hex}",
+        "enable.auto.commit": False,
+        "enable.partition.eof": True,
+        "auto.offset.reset": "error",
+        "isolation.level": "read_uncommitted",
+    })
+
+
+def fetch_bounds(consumer, topic):
+    return [
+        consumer.get_watermark_offsets(kafka.TopicPartition(topic, partition), timeout=TIMEOUT)
+        for partition in PARTITIONS
+    ]
+
+
+def bounds(endpoint, topic, *, auth=None):
+    consumer = consumer_for(endpoint, auth)
+    try:
+        return fetch_bounds(consumer, topic)
+    finally:
+        consumer.close()
+
+
+def read(endpoint, topic, expected_bounds, *, auth=None):
+    actual = {partition: [] for partition in PARTITIONS}
+    eof = set()
+    consumer = consumer_for(endpoint, auth)
+    try:
+        observed = fetch_bounds(consumer, topic)
+        assert observed == expected_bounds, (endpoint, observed, expected_bounds)
+        consumer.assign([
+            kafka.TopicPartition(topic, partition, start)
+            for partition, (start, _) in zip(PARTITIONS, expected_bounds)
+        ])
+        deadline = time.monotonic() + TIMEOUT
+        while len(eof) < len(PARTITIONS) and time.monotonic() < deadline:
+            message = consumer.poll(0.25)
+            if message is None:
+                continue
+            partition = message.partition()
+            if message.error() is not None:
+                assert message.error().code() == kafka.KafkaError._PARTITION_EOF, message.error()
+                assert message.offset() == expected_bounds[partition][1], message.offset()
+                eof.add(partition)
+                continue
+            assert message.topic() == topic and partition not in eof
+            timestamp_type, timestamp = message.timestamp()
+            assert timestamp_type == kafka.TIMESTAMP_CREATE_TIME, message.timestamp()
+            actual[partition].append(
+                (partition, message.offset(), timestamp, message.key(), message.value(), message.headers())
+            )
+        assert eof == set(PARTITIONS), (endpoint, actual, eof)
+        return [record for partition in PARTITIONS for record in actual[partition]]
+    finally:
+        consumer.close()
+
+
+class Catalog:
+    ROOT_FROM = """
+        FROM kafka_diskless.root_partitions p JOIN kafka_diskless.topics t ON t.id=p.topic_id
+        WHERE t.name=:'topic'
+    """
+
+    def __init__(self, topic):
+        self.args = [
+            "psql", "-XAtq", "-d", os.environ["KAFKA_POSTGRES_URL"],
+            "-v", "ON_ERROR_STOP=1", "-v", f"topic={topic}",
+        ]
+
+    def query(self, sql, *, branch=None):
+        args = self.args if branch is None else [*self.args, "-v", f"branch={branch}"]
+        return subprocess.check_output(args, input=sql, text=True, timeout=TIMEOUT).strip()
+
+    def heads(self):
+        rows = self.query("SELECT p.start_offset,p.next_offset " + self.ROOT_FROM +
+                          " ORDER BY p.partition_index;")
+        return [tuple(map(int, row.split("|"))) for row in rows.splitlines()]
+
+    def manifests(self):
+        return self.query("""
+            SELECT p.partition_index,b.base_offset,b.record_count,b.object_key,encode(b.digest,'hex')
+              FROM kafka_diskless.batches b
+              JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id
+              JOIN kafka_diskless.topics t ON t.id=p.topic_id
+             WHERE t.name=:'topic' ORDER BY p.partition_index,b.base_offset;
+        """)
+
+    def branch_partitions(self, branch):
+        return self.query("""
+            SELECT p.partition_index,p.start_offset,p.fork_offset,p.next_offset,count(b.base_offset)
+              FROM kafka_diskless.branch_partitions p
+              JOIN kafka_diskless.branch_topics t ON t.topic_id=p.topic_id
+              JOIN kafka_diskless.branches c ON c.cluster_id=t.cluster_id
+              LEFT JOIN kafka_diskless.branch_batches b ON b.partition_id=p.id
+             WHERE c.name=:'branch' GROUP BY p.id ORDER BY p.partition_index;
+        """, branch=branch)
+
+    @contextmanager
+    def block_publication(self, work, partition):
+        # The lock wait makes the partially published bootstrap observable before SIGKILL.
+        log = work / "catalog-lock.log"
+        with log.open("w") as output, subprocess.Popen(
+            self.args, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, text=True,
+        ) as transaction:
+            try:
+                transaction.stdin.write(
+                    "BEGIN; SELECT p.id " + self.ROOT_FROM +
+                    f" AND p.partition_index={partition:d} FOR UPDATE OF p; SELECT pg_backend_pid();\n"
+                )
+                transaction.stdin.flush()
+
+                def locked():
+                    assert transaction.poll() is None, log.read_text()
+                    return len(log.read_text().splitlines()) == 2
+
+                until(locked, f"partition {partition} catalog lock")
+                blocker = int(log.read_text().splitlines()[1])
+                yield lambda: self.query(
+                    f"SELECT EXISTS (SELECT FROM pg_stat_activity WHERE "
+                    f"{blocker}=ANY(pg_blocking_pids(pid)));"
+                ) == "t"
+            finally:
+                transaction.stdin.write("ROLLBACK;\n\\q\n")
+                transaction.stdin.flush()
+                assert transaction.wait(TIMEOUT) == 0, log.read_text()
+
+
+def launch(command, work, name, env):
+    with (work / f"{name}.log").open("wb") as output:
+        return subprocess.Popen(command, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+        process.wait(TIMEOUT)
+
+
+def wait_heads(catalog, process, expected):
+    def reached():
+        assert process.poll() is None, f"Mirror process exited with {process.returncode}"
+        return catalog.heads() == expected
+
+    until(reached, f"durable mirror heads {expected}")
+
+
+def check_rejects_write(endpoint, topic, expected_error, *, auth=None):
+    producer = kafka.Producer({**config(endpoint, auth), "enable.idempotence": False, "message.timeout.ms": 6000})
+    result = []
+    producer.produce(topic, partition=0, value=b"must be rejected",
+                     on_delivery=lambda error, _: result.append(error))
+    assert producer.flush(8) == 0
+    assert len(result) == 1 and result[0] is not None, result
+    assert result[0].code() == expected_error, result
+
+
+def available_endpoint():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return f"127.0.0.1:{listener.getsockname()[1]}"
+
+
+def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
+    topic = f"mirror-{uuid.uuid4().hex[:12]}"
+    forks = [(f"{topic}-replay", "replay-after-fork"), (f"{topic}-debug", "debug-after-fork")]
+    epoch = int(time.time() * 1000) - 60_000
+    catalog = Catalog(topic)
+    admin = AdminClient(config(source, seeder_auth))
+    root_addr = available_endpoint()
+    mirror_command = [binary, "mirror", "--source", source, "--topic", topic]
+    mirror_env = {key: value for key, value in os.environ.items() if key not in (SEEDER_USERNAME, SEEDER_PASSWORD)}
+    processes = []
+
+    try:
+        initial_trace = trace.read_bytes()
+        create(admin, topic)
+        allow_mirror_reads(admin, topic, mirror_auth)
+        # Flush at the deletion offset so it is a known batch boundary.
+        send(source, topic, fixture(0, 0, LOG_START, "source", epoch), auth=seeder_auth)
+        delete_before(admin, topic, LOG_START)
+        empty_heads = [(LOG_START, LOG_START), (0, 0)]
+        assert bounds(source, topic, auth=mirror_auth) == empty_heads
+        if mirror_auth is not None:
+            check_rejects_write(source, topic, kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED, auth=mirror_auth)
+            assert bounds(source, topic, auth=mirror_auth) == empty_heads
+            print(f"MIRROR_SOURCE_ACL principal={mirror_auth['sasl.username']} "
+                  "read=allowed produce=TOPIC_AUTHORIZATION_FAILED", flush=True)
+        root = start_broker(binary, work, root_addr, "mirror-root")
+        processes.append(root)
+        # Initialize empty catalog rows so the fixture can lock one partition before importing data.
+        initialize = launch(mirror_command, work, "mirror-empty-catalog", mirror_env)
+        processes.append(initialize)
+        wait_heads(catalog, initialize, empty_heads)
+        stop(initialize)
+
+        send(source, topic, fixture(0, LOG_START, PREFIX_END, "source", epoch), auth=seeder_auth)
+        send(source, topic, fixture(1, 0, 2, "source", epoch), auth=seeder_auth)
+        bootstrap_bounds = [(LOG_START, PREFIX_END), (0, 2)]
+        assert bounds(source, topic, auth=mirror_auth) == bootstrap_bounds
+        prefix = [(LOG_START, PREFIX_END), (0, 0)]
+        with catalog.block_publication(work, 1) as writer_is_blocked:
+            first = launch(mirror_command, work, "mirror-first-bootstrap", mirror_env)
+            processes.append(first)
+            wait_heads(catalog, first, prefix)
+            until(writer_is_blocked, "partition 1 bootstrap publication blocked before its first commit")
+            assert catalog.heads() == prefix, catalog.heads()
+            first.kill()
+            assert first.wait(TIMEOUT) == -signal.SIGKILL
+
+        assert catalog.heads() == prefix
+        prefix_manifests = set(catalog.manifests().splitlines())
+        assert prefix_manifests and all(row.startswith("0|") for row in prefix_manifests)
+        send(source, topic, fixture(0, PREFIX_END, FORK_END, "source", epoch), auth=seeder_auth)
+        send(source, topic, fixture(1, 2, 6, "source", epoch), auth=seeder_auth)
+        fork_bounds = [(LOG_START, FORK_END), (0, 6)]
+        resumed = launch(mirror_command, work, "mirror-resumed", mirror_env)
+        processes.append(resumed)
+        wait_heads(catalog, resumed, fork_bounds)
+        inherited = fixture(0, LOG_START, FORK_END, "source", epoch) + fixture(1, 0, 6, "source", epoch)
+        assert read(source, topic, fork_bounds, auth=mirror_auth) == inherited
+        assert read(root_addr, topic, fork_bounds) == inherited
+        root_manifests = catalog.manifests()
+        assert prefix_manifests <= set(root_manifests.splitlines())
+        for partition, (start, end) in enumerate(fork_bounds):
+            cursor = start
+            for row in root_manifests.splitlines():
+                index, base, count, _, _ = row.split("|")
+                if int(index) == partition:
+                    assert int(base) == cursor, row
+                    cursor += int(count)
+            assert cursor == end, (partition, cursor, end)
+        check_rejects_write(root_addr, topic, kafka.KafkaError.POLICY_VIOLATION)
+        assert catalog.heads() == fork_bounds and catalog.manifests() == root_manifests
+        print(f"MIRROR_RECOVERY topic={topic} bootstrap_source={bootstrap_bounds} "
+              f"killed_heads={prefix} recovered_heads={fork_bounds} "
+              f"matched_records={len(inherited)} root_produce=POLICY_VIOLATION", flush=True)
+
+        # No active Kafka reads or uploads during the access log measurement.
+        resumed.send_signal(signal.SIGSTOP)
+        try:
+            before = trace.read_bytes()
+            assert before.startswith(initial_trace), "Azurite access log rotated during the run"
+            access = before[len(initial_trace):]
+            assert b'"PUT ' in access and b'"GET ' in access, "Azurite did not log this run's PUT and GET"
+            for branch, _ in forks:
+                assert catalog.branch_partitions(branch) == ""
+                command = [kbr, "branch", "create", branch, "--from", "prod", "--topic", topic]
+                print(subprocess.check_output(command, text=True, timeout=TIMEOUT).strip(), flush=True)
+            after = trace.read_bytes()
+        finally:
+            resumed.send_signal(signal.SIGCONT)
+        (work / "trace-before.log").write_bytes(before)
+        (work / "trace-after.log").write_bytes(after)
+        assert before == after, f"Azurite access log changed by {len(after) - len(before)} bytes"
+        assert catalog.manifests() == root_manifests
+        pristine_fork = [
+            f"{partition}|{start}|{end}|{end}|0"
+            for partition, (start, end) in enumerate(fork_bounds)
+        ]
+        for branch, _ in forks:
+            assert catalog.branch_partitions(branch).splitlines() == pristine_fork
+        print(f"MIRROR_FORK count={len(forks)} payload_requests=0 child_manifest_rows=0 "
+              f"access_log_bytes={len(before)} sha256={hashlib.sha256(before).hexdigest()}", flush=True)
+
+        children = []
+        for branch, label in forks:
+            child_addr = available_endpoint()
+            child = start_broker(binary, work, child_addr, branch, branch=branch)
+            processes.append(child)
+            assert read(child_addr, topic, fork_bounds) == inherited
+            suffix = fixture(0, FORK_END, FORK_END + 1, label, epoch)
+            send(child_addr, topic, suffix)
+            children.append((branch, child_addr, suffix))
+        upstream = fixture(0, FORK_END, FORK_END + 2, "source-after-fork", epoch)
+        assert bounds(source, topic, auth=mirror_auth) == bounds(root_addr, topic) == fork_bounds
+        send(source, topic, upstream, auth=seeder_auth)
+        followed = [(LOG_START, FORK_END + 2), (0, 6)]
+        wait_heads(catalog, resumed, followed)
+        split = FORK_END - LOG_START
+        assert read(source, topic, followed, auth=mirror_auth) == read(root_addr, topic, followed) == (
+            inherited[:split] + upstream + inherited[split:]
+        )
+        for branch, child_addr, suffix in children:
+            assert read(child_addr, topic, [(LOG_START, FORK_END + 1), (0, 6)]) == (
+                inherited[:split] + suffix + inherited[split:]
+            )
+            assert catalog.branch_partitions(branch).splitlines() == [
+                f"0|{LOG_START}|{FORK_END}|{FORK_END + 1}|1",
+                "1|0|6|6|0",
+            ]
+        print(f"MIRROR_ISOLATION offset={FORK_END} root=source-after-fork "
+              "children=replay-after-fork,debug-after-fork "
+              f"root_end={FORK_END + 2} child_end={FORK_END + 1}", flush=True)
+
+        stop(resumed)
+        followed_manifests = catalog.manifests()
+
+        def expect_refusal(name, reason):
+            attempt = launch(mirror_command, work, name, mirror_env)
+            processes.append(attempt)
+            assert attempt.wait(TIMEOUT) != 0, name
+            diagnostic = (work / f"{name}.log").read_text().strip()
+            assert reason in diagnostic, diagnostic
+            assert catalog.heads() == followed and catalog.manifests() == followed_manifests
+            print(f"{name}: {diagnostic}", flush=True)
+
+        retention_end = FORK_END + 6
+        send(source, topic, fixture(0, FORK_END + 2, retention_end, "trimmed", epoch), auth=seeder_auth)
+        delete_before(admin, topic, retention_end)
+        assert bounds(source, topic, auth=mirror_auth)[0] == (retention_end, retention_end)
+        expect_refusal("MIRROR_RETENTION_GAP", "source retention gap")
+
+        admin.delete_topics([topic], request_timeout=TIMEOUT)[topic].result(TIMEOUT)
+        until(lambda: topic not in admin.list_topics(timeout=TIMEOUT).topics, "source topic deletion")
+        create(admin, topic)
+        send(source, topic, fixture(0, 0, retention_end, "recreated", epoch), auth=seeder_auth)
+        assert bounds(source, topic, auth=mirror_auth)[0] == (0, retention_end)
+        expect_refusal("MIRROR_SOURCE_RECREATED", "source cluster or topic ID changed")
+    finally:
+        for process in reversed(processes):
+            stop(process)
+
+
+def main():
+    root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, help="disposable Apache Kafka 4.4 bootstrap address")
+    parser.add_argument("--bin-dir", type=Path, default=root / "target/release")
+    parser.add_argument("--work-dir", type=Path, help="parent directory for retained per-run artifacts")
+    args = parser.parse_args()
+    seeder_auth = source_auth(parser, SEEDER_USERNAME, SEEDER_PASSWORD)
+    mirror_auth = source_auth(parser, MIRROR_USERNAME, MIRROR_PASSWORD)
+    if (seeder_auth is None) != (mirror_auth is None):
+        parser.error("set both seeder and mirror credentials to test source ACLs")
+    if seeder_auth is not None and seeder_auth["sasl.username"] == mirror_auth["sasl.username"]:
+        parser.error("seeder and mirror must be different source principals")
+    for variable in ("KAFKA_POSTGRES_URL", "KAFKA_AZURE_CONTAINER", "KAFKA_BRANCH_AZURITE_LOG"):
+        if not os.environ.get(variable):
+            parser.error(f"set {variable} for the disposable services")
+    trace = Path(os.environ["KAFKA_BRANCH_AZURITE_LOG"]).resolve()
+    if not trace.is_file():
+        parser.error(f"Azurite access log does not exist at {trace}")
+    binary, kbr = (args.bin_dir.resolve() / name for name in ("kafka-broker", "kbr"))
+    if not all(os.access(path, os.X_OK) for path in (binary, kbr)):
+        parser.error(f"missing executable kafka-broker or kbr under {args.bin_dir}")
+    if args.work_dir is not None:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="kbr-mirror-", dir=args.work_dir)).resolve()
+    print(f"Mirror proof using librdkafka {kafka.libversion()[0]}; artifacts at {work}", flush=True)
+    try:
+        test_mirror(args.source, binary, kbr, trace, work, seeder_auth, mirror_auth)
+    except Exception:
+        for log in sorted(work.glob("*.log")):
+            if not log.name.startswith("trace-"):
+                print(f"--- {log.name} ---\n{log.read_text(errors='replace')[-8000:]}", flush=True)
+        raise
+    print("PASS stock Kafka mirror recovery and writable forks", flush=True)
+
+
+if __name__ == "__main__":
+    main()
