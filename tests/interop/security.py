@@ -112,6 +112,13 @@ def main():
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             endpoint = f"127.0.0.1:{listener.getsockname()[1]}"
+        partial = os.environ.copy()
+        del partial["KBR_SCRAM_CREDENTIALS_FILE"]
+        rejected_start = subprocess.run(
+            [args.broker.resolve(), "--listen", endpoint, "--data-dir", work / "partial"],
+            env=partial, capture_output=True, timeout=5, check=False,
+        )
+        assert rejected_start.returncode != 0 and b"KBR_SCRAM_CREDENTIALS_FILE" in rejected_start.stderr
         broker = start_broker(args.broker.resolve(), work, endpoint, "security")
         try:
             topic = f"security-{uuid.uuid4().hex}"

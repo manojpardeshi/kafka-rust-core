@@ -4,6 +4,7 @@ mod endpoint;
 mod groups;
 mod mirror;
 mod protocol;
+mod security;
 mod storage;
 mod wake;
 
@@ -48,7 +49,7 @@ impl Settings {
             }
             if option == "--help" || option == "-h" {
                 println!(
-                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license",
+                    "kafka-broker [--listen HOST:PORT] [--diskless [--branch NAME] [--branch-listener NAME,BIND,ADVERTISE]...] [--advertise HOST:PORT] [--data-dir PATH] [--segment-bytes N]\n       {}\n       kafka-broker --license\nSet KBR_TLS_CERT_FILE, KBR_TLS_KEY_FILE and KBR_SCRAM_CREDENTIALS_FILE together to require SASL_SSL on every Kafka listener.",
                     mirror::USAGE
                 );
                 return Ok(None);
@@ -102,6 +103,7 @@ fn main() -> io::Result<()> {
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };
+    let security = security::Security::from_env()?.map(Arc::new);
     let advertised = settings
         .advertised
         .unwrap_or_else(|| settings.listen.clone());
@@ -129,24 +131,31 @@ fn main() -> io::Result<()> {
     // Bind and validate the entire configuration before serving any branch.
     let primary = listeners.remove(0);
     for (listener, advertise, broker) in listeners {
+        let security = security.clone();
         thread::Builder::new().spawn(move || {
-            if let Err(e) = serve_listener(listener, advertise, broker) {
+            if let Err(e) = serve_listener(listener, advertise, broker, security) {
                 eprintln!("listener stopped: {e}");
                 std::process::exit(1);
             }
         })?;
     }
-    serve_listener(primary.0, primary.1, primary.2)
+    serve_listener(primary.0, primary.1, primary.2, security)
 }
 
 fn serve_listener(
     listener: TcpListener,
     advertised: String,
     broker: Arc<Broker>,
+    security: Option<Arc<security::Security>>,
 ) -> io::Result<()> {
     eprintln!(
-        "broker 1 listening on {}, advertising {advertised}",
-        listener.local_addr()?
+        "broker 1 listening on {}, advertising {advertised} ({})",
+        listener.local_addr()?,
+        if security.is_some() {
+            "SASL_SSL/SCRAM-SHA-256"
+        } else {
+            "PLAINTEXT"
+        }
     );
     let active = Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
@@ -160,6 +169,8 @@ fn serve_listener(
         }
         stream.set_read_timeout(Some(Duration::from_secs(300)))?;
         stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_nodelay(true)?;
+        let security = security.clone();
         let broker = Arc::clone(&broker);
         let counter = Arc::clone(&active);
         counter.fetch_add(1, Ordering::Relaxed);
@@ -171,7 +182,11 @@ fn serve_listener(
                 }
             }
             let _connection = Connection(counter);
-            if let Err(e) = protocol::serve(stream, &broker) {
+            let result = match security {
+                Some(settings) => settings.serve(stream, &broker),
+                None => protocol::serve(stream, &broker, false),
+            };
+            if let Err(e) = result {
                 eprintln!("connection closed: {e}");
             }
         }) {
