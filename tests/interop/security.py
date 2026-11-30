@@ -88,12 +88,16 @@ def librdkafka_check(work, endpoint, topic, password):
 
     rejected({**config, "sasl.password": "incorrect"}, kafka.KafkaError._AUTHENTICATION)
     rejected({**config, "ssl.ca.location": str(work / "untrusted.pem")}, kafka.KafkaError._SSL)
+    # The certificate covers the IP address only. Reaching the same listener
+    # as localhost with the trusted CA must fail hostname validation.
+    port = endpoint.rsplit(":", 1)[1]
+    rejected({**config, "bootstrap.servers": f"localhost:{port}", "broker.address.family": "v4"}, kafka.KafkaError._SSL)
     # A client which trusts the certificate but supplies no SASL exchange must
     # also be refused metadata. The listener remains reachable throughout.
     tls_only = {key: value for key, value in config.items() if not key.startswith("sasl.")}
     rejected({**tls_only, "security.protocol": "SSL"})
     assert topic in producer.list_topics(timeout=5).topics
-    print("PASS librdkafka SASL_SSL SCRAM-SHA-256 produce/fetch, wrong password, untrusted CA and TLS-only denial")
+    print("PASS librdkafka SASL_SSL SCRAM-SHA-256 produce/fetch, wrong password, untrusted CA, hostname mismatch and TLS-only denial")
 
 
 def main():

@@ -66,7 +66,9 @@ final class SecurityInterop {
 
         rejected(config(bootstrap, trusted, "incorrect"), SaslAuthenticationException.class);
         rejected(config(bootstrap, directory.resolve("untrusted.pem"), password), SslAuthenticationException.class);
-        System.out.println("PASS Java SASL_SSL SCRAM-SHA-256 produce/fetch, wrong password and untrusted CA");
+        String alias = "localhost" + bootstrap.substring(bootstrap.lastIndexOf(':'));
+        rejected(config(alias, trusted, password), SslAuthenticationException.class);
+        System.out.println("PASS Java SASL_SSL SCRAM-SHA-256 produce/fetch, wrong password, untrusted CA and hostname mismatch");
     }
 
     private static void rejected(Map<String, Object> config, Class<? extends Exception> expected) throws Exception {
