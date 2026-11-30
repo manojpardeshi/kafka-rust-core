@@ -5,10 +5,13 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+import select
 import signal
 import socket
+import socketserver
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -22,6 +25,7 @@ from librdkafka import start_broker
 
 TIMEOUT = 30
 PARTITIONS = (0, 1)
+SOURCE_START = 3
 LOG_START = 4
 PREFIX_END = 8
 FORK_END = 16
@@ -90,6 +94,7 @@ def send(endpoint, topic, records, *, auth=None):
         "enable.idempotence": False,
         "compression.codec": "gzip",
         "batch.num.messages": 2,
+        "linger.ms": 100,
         "max.in.flight.requests.per.connection": 1,
         "message.timeout.ms": 10000,
     })
@@ -222,6 +227,32 @@ class Catalog:
         """, branch=branch)
 
     @contextmanager
+    def timeout_once_during_publication(self):
+        # nextval survives rollback. Cancel the first matching manifest insert;
+        # subsequent inserts succeed, including a retry in the same process.
+        schema = f"mirror_proof_{uuid.uuid4().hex}"
+        self.query(f"""
+            CREATE SCHEMA {schema};
+            CREATE SEQUENCE {schema}.calls;
+            CREATE FUNCTION {schema}.timeout_once() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF EXISTS (SELECT FROM kafka_diskless.root_partitions p
+                           JOIN kafka_diskless.topics t ON t.id=p.topic_id
+                           WHERE p.id=NEW.partition_id AND t.name=TG_ARGV[0])
+                   AND nextval('{schema}.calls') = 1 THEN
+                    RAISE EXCEPTION 'mirror proof: statement timeout' USING ERRCODE = '57014';
+                END IF;
+                RETURN NEW;
+            END $$;
+            CREATE TRIGGER {schema} BEFORE INSERT ON kafka_diskless.batches
+                FOR EACH ROW EXECUTE FUNCTION {schema}.timeout_once(:'topic');
+        """)
+        try:
+            yield lambda: int(self.query(f"SELECT last_value FROM {schema}.calls;"))
+        finally:
+            self.query(f"DROP TRIGGER {schema} ON kafka_diskless.batches; DROP SCHEMA {schema} CASCADE;")
+
+    @contextmanager
     def block_publication(self, work, partition):
         # The lock wait makes the partially published bootstrap observable before SIGKILL.
         log = work / "catalog-lock.log"
@@ -286,6 +317,41 @@ def available_endpoint():
         return f"127.0.0.1:{listener.getsockname()[1]}"
 
 
+@contextmanager
+def drop_first_bootstrap(source):
+    # Drop the first real connection during SASL/Metadata, then forward
+    # subsequent bootstrap traffic. Kafka still advertises its real leaders.
+    host, port = source.split(",")[0].rsplit(":", 1)
+    dropped = threading.Event()
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            if not dropped.is_set():
+                dropped.set()
+                return
+            with socket.create_connection((host.strip("[]"), int(port)), TIMEOUT) as upstream:
+                peers = {self.request: upstream, upstream: self.request}
+                try:
+                    while True:
+                        for peer in select.select(list(peers), [], [], TIMEOUT)[0]:
+                            data = peer.recv(65536)
+                            if not data:
+                                return
+                            peers[peer].sendall(data)
+                except (ConnectionError, TimeoutError):
+                    return
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler) as proxy:
+        proxy.daemon_threads = True
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"127.0.0.1:{proxy.server_address[1]}", dropped
+        finally:
+            proxy.shutdown()
+            thread.join(TIMEOUT)
+
+
 def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
     topic = f"mirror-{uuid.uuid4().hex[:12]}"
     forks = [(f"{topic}-replay", "replay-after-fork"), (f"{topic}-debug", "debug-after-fork")]
@@ -301,31 +367,58 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         initial_trace = trace.read_bytes()
         create(admin, topic)
         allow_mirror_reads(admin, topic, mirror_auth)
-        # Flush at the deletion offset so it is a known batch boundary.
+        # Produce gzip batches [0,2) and [2,4), then retain only the suffix
+        # at offset 3 of the second batch. The mirror must start at 4.
         send(source, topic, fixture(0, 0, LOG_START, "source", epoch), auth=seeder_auth)
-        delete_before(admin, topic, LOG_START)
+        delete_before(admin, topic, SOURCE_START)
         empty_heads = [(LOG_START, LOG_START), (0, 0)]
-        assert bounds(source, topic, auth=seeder_auth) == empty_heads
+        assert bounds(source, topic, auth=seeder_auth) == [(SOURCE_START, LOG_START), (0, 0)]
         if mirror_auth is not None:
             check_rejects_write(source, topic, kafka.KafkaError.TOPIC_AUTHORIZATION_FAILED, auth=mirror_auth)
-            assert bounds(source, topic, auth=seeder_auth) == empty_heads
+            assert bounds(source, topic, auth=seeder_auth) == [(SOURCE_START, LOG_START), (0, 0)]
         root = start_broker(binary, work, root_addr, "mirror-root")
         processes.append(root)
         # Initialize empty catalog rows so the fixture can lock one partition before importing data.
-        initialize = launch(mirror_command, work, "mirror-empty-catalog", mirror_env)
-        processes.append(initialize)
-        wait_heads(catalog, initialize, empty_heads)
-        stop(initialize)
+        with drop_first_bootstrap(source) as (bootstrap, dropped):
+            initialize = launch([binary, "mirror", "--source", bootstrap, "--topic", topic],
+                                work, "mirror-empty-catalog", mirror_env)
+            processes.append(initialize)
+            wait_heads(catalog, initialize, empty_heads)
+            assert dropped.is_set()
+            competitor = launch(mirror_command, work, "mirror-competitor", mirror_env)
+            processes.append(competitor)
+            assert competitor.wait(TIMEOUT) != 0
+            diagnostic = (work / "mirror-competitor.log").read_text().lower()
+            assert topic in diagnostic and "lock" in diagnostic, diagnostic
+            # An aligned, nonempty start must retain its full first batch.
+            # Bootstrap another topic while the first worker owns its lock.
+            aligned = f"{topic}-aligned"
+            create(admin, aligned)
+            allow_mirror_reads(admin, aligned, mirror_auth)
+            send(source, aligned, fixture(0, 0, 4, "aligned", epoch), auth=seeder_auth)
+            delete_before(admin, aligned, 2)
+            other = launch([binary, "mirror", "--source", source, "--topic", aligned],
+                           work, "mirror-aligned", mirror_env)
+            processes.append(other)
+            wait_heads(Catalog(aligned), other, [(2, 4), (0, 0)])
+            assert read(root_addr, aligned, [(2, 4), (0, 0)]) == fixture(0, 2, 4, "aligned", epoch)
+            stop(other)
+            assert initialize.poll() is None
+            stop(initialize)
+        print(f"MIRROR_BOOTSTRAP source_start={SOURCE_START} catalog_start={LOG_START} "
+              "aligned_start=2 empty_partition_start=0 bootstrap_disconnect=recovered competing_worker=rejected", flush=True)
 
         send(source, topic, fixture(0, LOG_START, PREFIX_END, "source", epoch), auth=seeder_auth)
-        send(source, topic, fixture(1, 0, 2, "source", epoch), auth=seeder_auth)
-        bootstrap_bounds = [(LOG_START, PREFIX_END), (0, 2)]
-        assert bounds(source, topic, auth=seeder_auth) == bootstrap_bounds
+        bootstrap_bounds = [(SOURCE_START, PREFIX_END), (0, 2)]
         prefix = [(LOG_START, PREFIX_END), (0, 0)]
         with catalog.block_publication(work, 1) as writer_is_blocked:
             first = launch(mirror_command, work, "mirror-first-bootstrap", mirror_env)
             processes.append(first)
             wait_heads(catalog, first, prefix)
+            # Make partition 1 available only after partition 0 has committed.
+            # An all-partition atomic pack cannot partially commit behind a lock.
+            send(source, topic, fixture(1, 0, 2, "source", epoch), auth=seeder_auth)
+            assert bounds(source, topic, auth=seeder_auth) == bootstrap_bounds
             until(writer_is_blocked, "partition 1 bootstrap publication blocked before its first commit")
             assert catalog.heads() == prefix, catalog.heads()
             first.kill()
@@ -340,16 +433,27 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
         send(source, topic, fixture(0, PREFIX_END, FORK_END, "source", epoch), auth=seeder_auth)
         send(source, topic, fixture(1, 2, 6, "source", epoch), auth=seeder_auth)
         fork_bounds = [(LOG_START, FORK_END), (0, 6)]
-        resumed = launch(mirror_command, work, "mirror-resumed", mirror_env)
-        processes.append(resumed)
-        wait_heads(catalog, resumed, fork_bounds)
+        with catalog.timeout_once_during_publication() as publication_calls:
+            resumed = launch(mirror_command, work, "mirror-resumed", mirror_env)
+            processes.append(resumed)
+            wait_heads(catalog, resumed, fork_bounds)
+            assert publication_calls() > 1, "expected the timed-out publication to retry"
         inherited = fixture(0, LOG_START, FORK_END, "source", epoch) + fixture(1, 0, 6, "source", epoch)
         # librdkafka's reference consumer uses a group coordinator even with manual
         # assignment. Read snapshots as the seeder so the mirror needs only topic ACLs.
-        assert read(source, topic, fork_bounds, auth=seeder_auth) == inherited
+        source_fork_bounds = [(SOURCE_START, FORK_END), (0, 6)]
+        skipped = fixture(0, SOURCE_START, LOG_START, "source", epoch)
+        assert read(source, topic, source_fork_bounds, auth=seeder_auth) == skipped + inherited
         assert read(root_addr, topic, fork_bounds) == inherited
         root_manifests = catalog.manifests()
         assert prefix_manifests <= set(root_manifests.splitlines())
+        object_partitions = {}
+        for row in root_manifests.splitlines():
+            partition, _, _, key, _ = row.split("|")
+            object_partitions.setdefault(key, set()).add(int(partition))
+        assert set(PARTITIONS) in object_partitions.values(), object_partitions
+        print(f"MIRROR_PACK objects={len(object_partitions)} batches={len(root_manifests.splitlines())} "
+              "cross_partition=true publication_timeout=recovered", flush=True)
         for partition, (start, end) in enumerate(fork_bounds):
             cursor = start
             for row in root_manifests.splitlines():
@@ -399,14 +503,16 @@ def test_mirror(source, binary, kbr, trace, work, seeder_auth, mirror_auth):
             send(child_addr, topic, suffix)
             children.append((branch, child_addr, suffix))
         upstream = fixture(0, FORK_END, FORK_END + 2, "source-after-fork", epoch)
-        assert bounds(source, topic, auth=seeder_auth) == bounds(root_addr, topic) == fork_bounds
+        assert bounds(source, topic, auth=seeder_auth) == source_fork_bounds
+        assert bounds(root_addr, topic) == fork_bounds
         send(source, topic, upstream, auth=seeder_auth)
         followed = [(LOG_START, FORK_END + 2), (0, 6)]
         wait_heads(catalog, resumed, followed)
         split = FORK_END - LOG_START
-        assert read(source, topic, followed, auth=seeder_auth) == read(root_addr, topic, followed) == (
-            inherited[:split] + upstream + inherited[split:]
-        )
+        expected_followed = inherited[:split] + upstream + inherited[split:]
+        source_followed = [(SOURCE_START, FORK_END + 2), (0, 6)]
+        assert read(source, topic, source_followed, auth=seeder_auth) == skipped + expected_followed
+        assert read(root_addr, topic, followed) == expected_followed
         for branch, child_addr, suffix in children:
             assert read(child_addr, topic, [(LOG_START, FORK_END + 1), (0, 6)]) == (
                 inherited[:split] + suffix + inherited[split:]
