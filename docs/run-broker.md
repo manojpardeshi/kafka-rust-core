@@ -20,6 +20,61 @@ Before upgrading an existing diskless catalog, stop older brokers and CLI proces
 
 The broker writes no local partition files in this mode. Preserve the PostgreSQL database and Blob container together. Run `kbr gc` to reclaim unreachable payloads after the grace period. Use a private PostgreSQL connection for this slice. Transactions and production Azure qualification are later release gates.
 
+### Authenticate Kafka clients with TLS and SCRAM
+
+In a source build, set all three variables below to require `SASL_SSL` with `SCRAM-SHA-256` on **every Kafka listener** in the broker process, including branch listeners. The default local demo uses plaintext when all three are unset. A partial configuration stops startup. Use a server certificate whose subject alternative names include each advertised hostname, and a PEM private key readable by the broker service account.
+
+```sh
+python3 tools/create-scram-users.py /etc/kbr/users.json replay-client
+export KBR_TLS_CERT_FILE=/etc/kbr/broker-chain.pem
+export KBR_TLS_KEY_FILE=/etc/kbr/broker-key.pem
+export KBR_SCRAM_CREDENTIALS_FILE=/etc/kbr/users.json
+kafka-broker --diskless --listen 0.0.0.0:9093 --advertise kafka.example.com:9093
+```
+
+Run the Python command as the service account or give it ownership of the generated file. The tool prompts for a password per username and creates a mode-0600 file containing salted SCRAM verifiers. To rotate credentials or certificates, prepare replacement files, replace them and restart the process. Each authenticated user can access the topics served by a listener. Per-user topic and branch ACLs are future work. The separate administrative endpoint uses its own token. Mirror worker connections to upstream Kafka have their own settings.
+
+For the Java client, use the following properties with a PEM CA file and your actual credential. Protect the client configuration file.
+
+```properties
+bootstrap.servers=kafka.example.com:9093
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-256
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="replay-client" password="<password>";
+ssl.truststore.type=PEM
+ssl.truststore.location=/etc/kbr/ca.pem
+ssl.endpoint.identification.algorithm=https
+```
+
+For librdkafka, use the following properties.
+
+```properties
+bootstrap.servers=kafka.example.com:9093
+security.protocol=SASL_SSL
+sasl.mechanisms=SCRAM-SHA-256
+sasl.username=replay-client
+sasl.password=<password>
+ssl.ca.location=/etc/kbr/ca.pem
+ssl.endpoint.identification.algorithm=https
+```
+
+To reproduce the client checks with the test PostgreSQL and Azurite settings, run `python3 tests/interop/security.py --broker target/release/kafka-broker` after a release build. The script uses Java 21, Maven, OpenSSL and Python with `confluent-kafka`. It generates temporary test credentials and certificates.
+
+### Use an Azure VM managed identity for Blob
+
+Attach a system-assigned or user-assigned identity to the Azure VM. On the existing destination container, assign the identity the **Storage Blob Data Contributor** role so the broker can write and read objects and GC can delete them. The role assignment scope is the storage account resource ID followed by `/blobServices/default/containers/CONTAINER`. [Configure a VM identity](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/how-to-configure-managed-identities) · [Assign a role at container scope](https://learn.microsoft.com/en-us/azure/storage/blobs/assign-azure-role-data-access)
+
+```sh
+unset KAFKA_AZURE_USE_EMULATOR KAFKA_AZURE_ACCESS_KEY
+export KAFKA_AZURE_AUTH=managed-identity
+export KAFKA_AZURE_ACCOUNT=examplestorage
+export KAFKA_AZURE_CONTAINER=kafka-slice
+export KAFKA_AZURE_ENDPOINT="https://${KAFKA_AZURE_ACCOUNT}.blob.core.windows.net"
+# For a user-assigned identity, also set KAFKA_AZURE_CLIENT_ID to its client ID.
+```
+
+Apply these settings to each process that opens the Blob store. The SDK requests storage tokens from the VM instance metadata service. This slice accepts the account's canonical public-Azure Blob endpoint for bearer tokens. The catalog retains its existing store identity when you switch authentication methods for the same account, endpoint and container. Local tests exercise token requests for both VM identity types against a mock metadata service. Live Azure verification still requires a keyless produce, broker restart and fetch on an identity-enabled VM.
+
 ### Mirror a topic from Apache Kafka
 
 Build the binaries from current source. Give the worker the same PostgreSQL and Blob settings as the destination broker. On the source Kafka cluster, grant its principal `Read`, `Describe` and `DescribeConfigs` for the selected topic. A separate source producer needs write access. The worker reads partitions directly and stores its positions in PostgreSQL.
