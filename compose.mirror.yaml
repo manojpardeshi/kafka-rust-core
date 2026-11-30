@@ -1,0 +1,80 @@
+name: kbr-mirror
+
+services:
+  kafka-source:
+    image: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: CLIENT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: CLIENT://kafka-source:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-source:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: CLIENT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CLIENT:SASL_PLAINTEXT,CONTROLLER:SASL_PLAINTEXT
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      KAFKA_SASL_MECHANISM_CONTROLLER_PROTOCOL: PLAIN
+      KAFKA_LISTENER_NAME_CONTROLLER_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="broker" password="broker-demo-only" user_broker="broker-demo-only";
+      KAFKA_LISTENER_NAME_CLIENT_PLAIN_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="broker" password="broker-demo-only" user_broker="broker-demo-only"
+        user_seeder="seeder-demo-only" user_mirror="mirror-demo-only";
+      KAFKA_AUTHORIZER_CLASS_NAME: org.apache.kafka.metadata.authorizer.StandardAuthorizer
+      KAFKA_ALLOW_EVERYONE_IF_NO_ACL_FOUND: "false"
+      KAFKA_SUPER_USERS: User:broker;User:seeder
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+      KAFKA_OPTS: -XX:-UseBASE64Intrinsics
+    tmpfs:
+      - /tmp/kraft-combined-logs:uid=1000,gid=1000,mode=0700
+    configs:
+      - source: mirror-seeder
+        target: /etc/kafka/mirror-seeder.properties
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka-source:9092", "--command-config", "/etc/kafka/mirror-seeder.properties", "--list"]
+      start_period: 10s
+      interval: 5s
+      timeout: 10s
+      retries: 15
+
+  azurite:
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        exec azurite-blob --blobHost 0.0.0.0 --location /data
+        --skipApiVersionCheck --disableProductStyleUrl --disableTelemetry
+        > /trace/access.log
+    volumes:
+      - azurite-trace:/trace
+
+  demo:
+    build:
+      target: mirror-demo
+    command: ["--source", "kafka-source:9092"]
+    environment:
+      KAFKA_BRANCH_AZURITE_LOG: /trace/access.log
+      KBR_MIRROR_SEEDER_USERNAME: seeder
+      KBR_MIRROR_SEEDER_PASSWORD: seeder-demo-only
+      KBR_MIRROR_SASL_USERNAME: mirror
+      KBR_MIRROR_SASL_PASSWORD: mirror-demo-only
+    volumes:
+      - azurite-trace:/trace:ro
+    depends_on:
+      kafka-source:
+        condition: service_healthy
+
+configs:
+  mirror-seeder:
+    file: ./demo/mirror-seeder.properties
+
+volumes:
+  azurite-trace:

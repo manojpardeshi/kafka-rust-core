@@ -49,7 +49,10 @@ impl Pins {
     }
 
     pub(super) fn pin(&self) -> io::Result<Pin> {
-        let mut session = self.0.get().map_err(io::Error::other)?;
+        let mut session = self
+            .0
+            .get()
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "object pin pool timed out"))?;
         if let Err(error) = session.as_mut().unwrap().query_one(PIN_OBJECTS, &[]) {
             // The server might have locked before the reply was lost.
             *session = None;

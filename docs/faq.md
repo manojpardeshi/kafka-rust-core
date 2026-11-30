@@ -10,11 +10,11 @@ Creating a branch while producers are writing requires a precise answer to “wh
 
 ## Can I use S3 or an existing Kafka cluster?
 
-The current broker branches topics written to kbr. Its Blob adapter supports Azure Blob Storage. The preview has completed produce and fetch benchmarks against a live Central US container, and its CI suite uses Azurite. Production qualification on Azure, S3/MinIO and GCS support, and ingestion from an existing Kafka cluster are roadmap items. [Run the diskless broker](run-broker.md#run-the-diskless-development-slice) · [Roadmap](../ROADMAP.md)
+The released preview branches topics written to Kbr. Current source builds also mirror a supported topic from Apache Kafka and let you fork the mirrored records. Its Blob adapter supports Azure Blob Storage. The preview has completed produce and fetch benchmarks against a live Central US container, and its CI suite uses Azurite. Production qualification on Azure and support for S3/MinIO and GCS remain roadmap items. [Mirror a topic](run-broker.md#mirror-a-topic-from-apache-kafka) [Run the diskless broker](run-broker.md#run-the-diskless-development-slice) · [Roadmap](../ROADMAP.md)
 
 ## What’s next?
 
-The next demo will mirror one topic from a stock Apache Kafka container using read-only source credentials, then fork it while upstream producers keep writing. The launch plan also covers TLS with SASL/SCRAM for Java and librdkafka, managed identity for Azure Blob, Prometheus metrics, and a same-region Azure benchmark. The static Linux downloads already ship with checksums. [One-week launch plan and acceptance tests](../ROADMAP.md#one-week-launch-plan)
+The source-build demo mirrors a topic from a stock Apache Kafka container using a read-only source principal, then forks it while upstream producers keep writing. The launch plan also covers TLS with SASL/SCRAM for Java and librdkafka, managed identity for Azure Blob, Prometheus metrics, and a same-region Azure benchmark. The static Linux downloads already ship with checksums. [One-week launch plan and acceptance tests](../ROADMAP.md#one-week-launch-plan)
 
 **After the launch milestone**, the roadmap includes multiple diskless brokers, Kafka transactions and Jepsen-style fault testing. The current preview runs a single broker. Its published crash tests cover process loss and restart with PostgreSQL and Blob storage available. [Crash-test scope](../tests/interop/README.md#diskless-crash-recovery)
 

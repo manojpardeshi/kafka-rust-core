@@ -4,6 +4,16 @@ COPY Cargo.toml Cargo.lock rust-toolchain.toml LICENSE ./
 COPY src ./src
 RUN cargo build --release --locked --bins
 
+FROM python:3.13-slim-bookworm AS mirror-demo
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends postgresql-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir confluent-kafka==2.16.2
+COPY --from=broker /src/target/release/kafka-broker /src/target/release/kbr /usr/local/bin/
+COPY tests/interop/mirror.py tests/interop/librdkafka.py /opt/interop/
+USER 10001:10001
+ENTRYPOINT ["python3", "-u", "/opt/interop/mirror.py", "--bin-dir", "/usr/local/bin"]
+
 FROM maven:3.9.11-eclipse-temurin-21 AS client
 WORKDIR /src
 COPY tests/interop/pom.xml ./

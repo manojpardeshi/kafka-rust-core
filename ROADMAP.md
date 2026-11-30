@@ -8,7 +8,7 @@ The days below are targets. For each milestone, share the PR or release, tested 
 
 ### 1. Mirror one existing Kafka topic · days 1–2
 
-A separate prototype has already resumed a two-partition mirror after interruption and created a writable fork. Bring that slice onto current `main`, including a catalog upgrade test for existing preview data. Keep the first demo scoped to fixed partitions, delete retention and contiguous, nontransactional batches.
+The source-build Compose demo covers a two-partition Apache Kafka topic and its writable fork. CI also checks a catalog upgrade with an existing preview manifest. This first slice covers fixed partitions, delete retention and contiguous, nontransactional batches. [Run the mirror demo](README.md#try-a-writable-fork-of-an-apache-kafka-topic)
 
 **Acceptance.** From a fresh clone, run a Compose demo with a pinned stock Apache Kafka 4.x container. Write keyed records with values, timestamps and ordered headers using a separate producer. Show that the mirror’s source credential can read the topic and is denied a Produce request. Kill the mirror partway through bootstrap, append more source records and restart it. Compare the source and mirrored partition offsets, keys, values, headers and timestamps. Fork while the mirror continues following the source. Read the shared prefix and then distinct values at the same next offset on the mirror and the child. Capture the object-store trace showing zero payload copies during fork creation.
 

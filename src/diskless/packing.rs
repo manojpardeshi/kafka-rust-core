@@ -33,6 +33,23 @@ pub(super) struct Job {
 
 pub(super) struct Packer(SyncSender<Vec<Job>>);
 
+pub(crate) fn pack_linger() -> io::Result<Duration> {
+    let linger = match std::env::var("KAFKA_PACK_LINGER_MS") {
+        Err(std::env::VarError::NotPresent) => DEFAULT_LINGER_MS,
+        value => value
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| *ms <= 250)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "KAFKA_PACK_LINGER_MS must be 0..250",
+                )
+            })?,
+    };
+    Ok(Duration::from_millis(linger))
+}
+
 impl Packer {
     pub(super) fn open(
         db: Arc<Catalog>,
@@ -40,20 +57,7 @@ impl Packer {
         pins: Arc<Pins>,
         #[cfg(feature = "diskless-crash-tests")] pause: Option<String>,
     ) -> io::Result<Self> {
-        let linger = match std::env::var("KAFKA_PACK_LINGER_MS") {
-            Err(std::env::VarError::NotPresent) => DEFAULT_LINGER_MS,
-            value => value
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|ms| *ms <= 250)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "KAFKA_PACK_LINGER_MS must be 0..250",
-                    )
-                })?,
-        };
-        let linger = Duration::from_millis(linger);
+        let linger = pack_linger()?;
         let (sender, queue) = mpsc::sync_channel(4);
         // A rendezvous allows exactly one group to gather/upload while the
         // preceding one publishes. Handoffs and publications stay in FIFO order.

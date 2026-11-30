@@ -8,6 +8,8 @@
 !tests
 !tests/interop
 !tests/interop/pom.xml
+!tests/interop/librdkafka.py
+!tests/interop/mirror.py
 !tests/interop/src
 !tests/interop/src/**
 !demo

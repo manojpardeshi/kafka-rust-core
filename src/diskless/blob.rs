@@ -319,6 +319,26 @@ fn map_error(error: object_store::Error, message: &'static str) -> io::Error {
             io::ErrorKind::PermissionDenied,
             "Azure Blob authentication or authorization failed",
         ),
+        object_store::Error::Generic { source, .. } => {
+            use object_store::client::{HttpError, HttpErrorKind};
+            let mut cause: &(dyn std::error::Error + 'static) = &*source;
+            let kind = loop {
+                if let Some(http) = cause.downcast_ref::<HttpError>() {
+                    break match http.kind() {
+                        HttpErrorKind::Timeout => io::ErrorKind::TimedOut,
+                        HttpErrorKind::Connect
+                        | HttpErrorKind::Interrupted
+                        | HttpErrorKind::Request => io::ErrorKind::WouldBlock,
+                        _ => io::ErrorKind::Other,
+                    };
+                }
+                match cause.source() {
+                    Some(inner) => cause = inner,
+                    None => break io::ErrorKind::Other,
+                }
+            };
+            io::Error::new(kind, message)
+        }
         _ => io::Error::other(message),
     }
 }
@@ -326,6 +346,27 @@ fn map_error(error: object_store::Error, message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_transport_failures_preserve_retry_kinds_without_logging_details() {
+        use object_store::client::{HttpError, HttpErrorKind};
+        for (provider, expected) in [
+            (HttpErrorKind::Timeout, io::ErrorKind::TimedOut),
+            (HttpErrorKind::Connect, io::ErrorKind::WouldBlock),
+            (HttpErrorKind::Decode, io::ErrorKind::Other),
+        ] {
+            let provider = object_store::Error::Generic {
+                store: "Azure",
+                source: Box::new(HttpError::new(
+                    provider,
+                    io::Error::other("private details"),
+                )),
+            };
+            let error = map_error(provider, "upload failed");
+            assert_eq!(error.kind(), expected);
+            assert_eq!(error.to_string(), "upload failed");
+        }
+    }
 
     #[test]
     fn emulator_identity_includes_custom_endpoint_and_container() -> io::Result<()> {

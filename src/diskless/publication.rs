@@ -48,6 +48,7 @@ struct LockedPartitions {
     // Indexed by the original job position. A missing row is a per-job error.
     ids: Vec<Option<Uuid>>,
     ends: BTreeMap<Uuid, i64>,
+    mirrored: BTreeSet<Uuid>,
 }
 
 impl Catalog {
@@ -77,6 +78,9 @@ impl Catalog {
                     return Err(ResponseError::InvalidRecord.code());
                 }
                 let id = id.ok_or(UNKNOWN_PARTITION)?;
+                if heads.mirrored.contains(&id) {
+                    return Err(ResponseError::PolicyViolation.code());
+                }
                 let producer = match batch.producer_id {
                     -1 if batch.epoch == -1 && batch.sequence == -1 => None,
                     pid if pid >= 0 && batch.epoch >= 0 && batch.sequence >= 0 => {
@@ -150,7 +154,7 @@ impl Catalog {
         // this same UUID order, independent of Kafka request order.
         let rows = if let Some(child) = &self.child {
             tx.query(
-                "SELECT r.ordinality,p.id,p.next_offset
+                "SELECT r.ordinality,p.id,p.next_offset,false
                  FROM unnest($1::text[], $2::integer[]) WITH ORDINALITY AS r(name,idx,ordinality)
                  JOIN kafka_diskless.topics t ON t.name=r.name
                  JOIN kafka_diskless.branch_topics bt ON bt.parent_topic_id=t.id AND bt.cluster_id=$3
@@ -160,7 +164,7 @@ impl Catalog {
             )
         } else {
             tx.query(
-                "SELECT r.ordinality,p.id,p.next_offset
+                "SELECT r.ordinality,p.id,p.next_offset,t.source_topic_id IS NOT NULL
                  FROM unnest($1::text[], $2::integer[]) WITH ORDINALITY AS r(name,idx,ordinality)
                  JOIN kafka_diskless.topics t ON t.name=r.name
                  JOIN kafka_diskless.root_partitions p ON p.topic_id=t.id AND p.partition_index=r.idx
@@ -171,10 +175,14 @@ impl Catalog {
         let mut heads = LockedPartitions {
             ids: vec![None; requests.len()],
             ends: BTreeMap::new(),
+            mirrored: BTreeSet::new(),
         };
         for row in rows {
             let index = row.get::<_, i64>(0) as usize - 1;
             let id = row.get(1);
+            if row.get::<_, bool>(3) {
+                heads.mirrored.insert(id);
+            }
             heads.ids[index] = Some(id);
             heads.ends.insert(id, row.get(2));
         }

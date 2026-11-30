@@ -260,6 +260,135 @@ fn gc_rechecks_after_inflight_put_and_resumes_tombstoned_deletes() {
 
 #[test]
 #[ignore = "requires disposable KAFKA_POSTGRES_URL and Azure Blob container"]
+fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
+    let _isolated = GC_TEST.lock().unwrap();
+    let url = std::env::var("KAFKA_POSTGRES_URL").unwrap();
+    let root = Diskless::open(ROOT).unwrap();
+    let name = Uuid::new_v4().to_string();
+    let source = Uuid::new_v4();
+    let bounds = [(53, 90), (21, 40)];
+    let mut worker = root.mirror_writer(&name).unwrap();
+    assert!(!worker.exists().unwrap());
+    assert!(
+        matches!(root.mirror_writer(&name), Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        worker.positions("upstream", source, &bounds).unwrap(),
+        [53, 21]
+    );
+    assert!(worker.exists().unwrap());
+    assert_eq!(root.db.start_offset(&name, 0), Ok(53));
+    assert_eq!(worker.tail(1).unwrap(), None);
+    assert!(
+        worker
+            .positions("upstream", Uuid::new_v4(), &bounds)
+            .is_err()
+    );
+    assert!(worker.positions("other", source, &bounds).is_err());
+    assert!(worker.positions("upstream", source, &bounds[..1]).is_err());
+    assert!(root.db.check_writable(&name, 0).is_err());
+    let ordinary = Uuid::new_v4().to_string();
+    root.create(&ordinary, 1, false).unwrap();
+    assert!(
+        root.mirror_writer(&ordinary)
+            .unwrap()
+            .positions("upstream", source, &[(0, 1)])
+            .is_err()
+    );
+
+    // These producer IDs belong to Kafka. No local producer was initialized.
+    let raw = |base: i64, value| {
+        let mut data = record(value, 123456789, 77).to_vec();
+        data[..8].copy_from_slice(&base.to_be_bytes());
+        data[12..16].copy_from_slice(&7i32.to_be_bytes());
+        Bytes::from(data)
+    };
+    let a = raw(53, 1);
+    let b = raw(54, 2);
+    let c = raw(55, 3);
+    let other = raw(21, 4);
+    assert!(
+        worker
+            .append(source, &[(0, 53, a.clone()), (0, 54, c.clone())])
+            .is_err()
+    );
+    assert_eq!(root.end_offset(&name, 0), Ok(53));
+    // Interleaving partitions keeps one object and distinct byte subranges.
+    let first = [
+        (0, 53, a.clone()),
+        (1, 21, other.clone()),
+        (0, 54, b.clone()),
+    ];
+    worker.append(source, &first).unwrap();
+    let refs = root.db.visible_refs(&name, 0, 53, 4096).unwrap().2;
+    let second_partition = root.db.visible_refs(&name, 1, 21, 4096).unwrap().2;
+    assert_eq!(refs[0].key, second_partition[0].key);
+    assert_eq!(second_partition[0].object_offset, a.len() as i64);
+    assert_eq!(refs[0].key, refs[1].key);
+    assert_eq!(refs[1].object_offset, (a.len() + other.len()) as i64);
+    // An ordinary broker that was already running during migration has no
+    // application-level mirror check. Its old-style manifest must also fail.
+    let legacy = root.db.connection().unwrap().execute(
+        "INSERT INTO kafka_diskless.batches
+         (partition_id,base_offset,record_count,object_key,digest,size_bytes)
+         SELECT partition_id,55,record_count,object_key,digest,size_bytes
+         FROM kafka_diskless.batches WHERE object_key=$1 AND base_offset=53",
+        &[&refs[0].key],
+    );
+    assert_eq!(
+        legacy.unwrap_err().as_db_error().unwrap().message(),
+        "writer does not own this root partition"
+    );
+    // A conflicting retry in either partition rolls back the entire pack.
+    assert!(
+        worker
+            .append(
+                source,
+                &[
+                    (1, 22, raw(22, 5)),
+                    (0, 54, raw(54, 99)),
+                    (0, 55, c.clone())
+                ]
+            )
+            .is_err()
+    );
+    assert_eq!(root.end_offset(&name, 0), Ok(55));
+    assert_eq!(root.end_offset(&name, 1), Ok(22));
+    assert!(worker.append(source, &[(0, 56, raw(56, 4))]).is_err());
+    let overlap = [(0, 54, b.clone()), (0, 55, c.clone())];
+    worker.append(source, &overlap).unwrap();
+
+    // Model a lost acknowledgement. A replacement worker locks the same topic,
+    // reloads durable heads and can replay the pack without advancing them.
+    drop(worker);
+    let mut worker = root.mirror_writer(&name).unwrap();
+    worker.append(source, &overlap).unwrap();
+    let stored = root.db.visible_refs(&name, 0, 55, 4096).unwrap().2;
+    assert_eq!(stored[0].object_offset, b.len() as i64);
+    assert_eq!(stored[0].digest, <[u8; 32]>::from(Sha256::digest(&c)));
+    assert_eq!(
+        worker.positions("upstream", source, &bounds).unwrap(),
+        [56, 22]
+    );
+    assert!(
+        worker
+            .positions("upstream", source, &[(57, 90), (21, 22)])
+            .is_err()
+    );
+    assert!(
+        worker
+            .positions("upstream", source, &[(53, 55), (21, 22)])
+            .is_err()
+    );
+    assert_eq!(retain_partition(&url, ROOT, &name, 0, 56).unwrap(), 56);
+    assert_eq!(
+        worker.tail(0).unwrap(),
+        Some((55, 7, Sha256::digest(&c).into()))
+    );
+}
+
+#[test]
+#[ignore = "requires disposable KAFKA_POSTGRES_URL and Azure Blob container"]
 fn next_upload_overlaps_blocked_publication_and_preserves_sequence_order() {
     let _isolated = GC_TEST.lock().unwrap();
     let url = std::env::var("KAFKA_POSTGRES_URL").unwrap();

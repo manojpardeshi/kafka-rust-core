@@ -1,7 +1,9 @@
 //! Payloads become visible only through a committed PostgreSQL manifest entry.
+mod mirror;
+pub(crate) use mirror::MirrorWriter;
 mod packing;
 mod pins;
-pub(crate) use packing::Pending;
+pub(crate) use packing::{MAX_BATCHES, OBJECT_TARGET_BYTES, Pending, pack_linger};
 pub(crate) mod catalog;
 
 use crate::broker::Topic;
@@ -104,7 +106,7 @@ impl Diskless {
         data: Bytes,
     ) -> Result<(packing::Job, Pending), i16> {
         // Reject unknown partitions before uploading an object. Publication rechecks the head.
-        self.db.end(&name, partition)?;
+        self.db.check_writable(&name, partition)?;
         let summary = batch::validate(&data, |_, _| ()).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 76i16
