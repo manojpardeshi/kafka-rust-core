@@ -73,7 +73,7 @@ export KAFKA_AZURE_ENDPOINT="https://${KAFKA_AZURE_ACCOUNT}.blob.core.windows.ne
 # For a user-assigned identity, also set KAFKA_AZURE_CLIENT_ID to its client ID.
 ```
 
-Apply these settings to each process that opens the Blob store. The SDK requests storage tokens from the VM instance metadata service. This slice accepts the account's canonical public-Azure Blob endpoint for bearer tokens. The catalog retains its existing store identity when you switch authentication methods for the same account, endpoint and container. Local tests exercise token requests for both VM identity types against a mock metadata service. Live Azure verification still requires a keyless produce, broker restart and fetch on an identity-enabled VM.
+Apply these settings to each process that opens the Blob store. The SDK requests storage tokens from the VM instance metadata service. This slice accepts the account's canonical public-Azure Blob endpoint for bearer tokens. The catalog retains its existing store identity when you switch authentication methods for the same account, endpoint and container. Local tests exercise token requests for both VM identity types against a mock metadata service. For the live gate, point `KAFKA_POSTGRES_URL` at the disposable catalog, apply the identity environment above and run the same `tests/interop/security.py` command on the VM. It produces over TLS, kills and restarts the broker, then reads the original record at offset 0 and the next write at offset 1. This live Azure gate is pending.
 
 ### Mirror a topic from Apache Kafka
 

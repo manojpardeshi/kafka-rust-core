@@ -125,9 +125,16 @@ def main():
             runner = Path(__file__).resolve().with_name("run.sh")
             subprocess.run([runner, "tls-scram", endpoint, topic, work], check=True, timeout=120,
                            env={**os.environ, "KBR_TEST_SCRAM_PASSWORD": password})
+            # Reopen both clients and storage on a fresh broker. Reading Java's
+            # offset 0 through librdkafka now exercises the cold Blob read path.
+            broker.kill()
+            assert broker.wait(timeout=5) == -9
+            broker = start_broker(args.broker.resolve(), work, endpoint, "security-restarted")
             librdkafka_check(work, endpoint, topic, password)
+            print("PASS authenticated records at offsets 0 and 1 after broker restart", flush=True)
         except Exception:
-            print((work / "broker-security.log").read_text(errors="replace"), flush=True)
+            for log in sorted(work.glob("broker-*.log")):
+                print(log.read_text(errors="replace"), flush=True)
             raise
         finally:
             broker.kill()
