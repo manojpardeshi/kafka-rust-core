@@ -38,11 +38,38 @@ kafka-broker --diskless --branch replay --listen 127.0.0.1:29092
 
 For an isolated Kafka listener configured for `SASL_PLAINTEXT` and the PLAIN mechanism, supply `KBR_MIRROR_SASL_USERNAME` and `KBR_MIRROR_SASL_PASSWORD` in the worker’s environment. This mode sends the credentials over an unencrypted connection. The Compose demo uses a private Docker network and disposable credentials. Omitting both variables selects ordinary Kafka plaintext. [Run the mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
 
-The first run binds the topic name to its source cluster and topic IDs, then starts each partition at its earliest available batch boundary. The worker publishes complete immutable batches and their next offsets together. Logs give the exclusive next offset for each partition. After stopping or killing the worker, rerun the same command against the same catalog to resume. While it is stopped, existing forks and previously published data remain available.
+On first use, the worker probes each partition at Kafka’s earliest offset before creating the mirror topic in PostgreSQL. A full first batch keeps its original base offset. If retention or `DeleteRecords` has removed part of that batch, the worker skips the records left in it. For example, a batch at offsets 2–3 with a source log start of 3 gives a mirror start of 4. An empty partition starts at its source end offset. Existing mirrors always resume from their durable heads. If the source deletes unread offsets, the worker reports a retention gap.
+
+The worker groups Fetch requests by leader and long-polls up to 500 ms with a one-byte minimum. It packs whole batches across partitions and successive fetches into each Blob object. The default linger is 3 ms (`KAFKA_PACK_LINGER_MS`, 0–250 ms). A pack holds up to 128 batches or 4 MiB. A larger supported batch gets its own object. After upload, one PostgreSQL transaction publishes the object ranges and advances all affected partition heads. Set `KBR_MIRROR_LOG=debug` to log one checkpoint per published object.
+
+One worker can own a topic in a destination catalog. A second worker for that topic exits with a lock diagnostic. Different topics can run concurrently. The worker refreshes metadata and retries transient connection, leader and storage failures with backoff. It observes Kafka throttle delays. After a process restart or a lost commit response it reads the committed heads before resuming.
 
 Clients can consume the mirrored root and write to its children. A current-head fork captures the last locally published offset in each partition. Historical forks use PostgreSQL publication time. Source offsets and producer timestamps survive ingestion.
 
-The worker supports a fixed partition set, `cleanup.policy=delete` and contiguous, nontransactional magic-2 batches. It stops on a retention gap, topic recreation, detected divergence, or a transactional or control batch. After permanent loss of unread source history, use a fresh mirror catalog to bootstrap from the new retained prefix. Test managed Kafka services separately before relying on them.
+The worker supports a fixed partition set, `cleanup.policy=delete` and contiguous, nontransactional magic-2 batches. Header keys must be valid UTF-8. Header values can contain arbitrary bytes. A changed source topic ID, detected history divergence, authentication or authorization failure, or an unsupported batch stops the worker. History below the source log start is unavailable for divergence checks. A partition-count change or permanent loss of unread history requires a fresh catalog. Test managed Kafka services separately before relying on them.
+
+#### Run the mirror under systemd
+
+For a worker installed at `/usr/local/bin/kafka-broker`, use a service such as the following. Put the source address (`APACHE_BOOTSTRAP`), catalog and Blob settings, and any source credentials in a protected `/etc/kbr/mirror.env` file. Use a service account that can run the binary.
+
+```ini
+[Unit]
+Description=Kbr mirror for orders
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=kbr
+EnvironmentFile=/etc/kbr/mirror.env
+ExecStart=/usr/local/bin/kafka-broker mirror --source ${APACHE_BOOTSTRAP} --topic orders
+Restart=always
+RestartSec=15s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+With `Restart=always`, systemd also restarts workers that exited on a fatal error. If the same diagnostic recurs, stop the unit, correct the cause and start it again. Published records and existing forks remain readable while ingestion is stopped.
 
 ### Serve several branches and administer the catalog
 

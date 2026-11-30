@@ -74,6 +74,8 @@ docker compose -f compose.yaml -f compose.mirror.yaml up --build --exit-code-fro
 docker compose -f compose.yaml -f compose.mirror.yaml down -v
 ```
 
+A new mirror starts at Kafka’s earliest offset in each partition if a complete batch starts there. If Kafka has deleted the beginning of that batch, Kbr skips its remaining records and starts at the next batch offset. For example, if offsets 2 and 3 share a batch and only offset 3 is retained, the mirror starts at 4.
+
 The demo interrupts ingestion, restarts the worker and compares offsets, keys, values, ordered headers and timestamps. A writable child shares the mirrored prefix and can write a different record at the same next offset while the mirror follows the source. The demo checks Azurite's request log during the fork. Mirror mode is available in source builds after `v0.3.0-preview`. [Worker setup and supported topics](docs/run-broker.md#mirror-a-topic-from-apache-kafka)
 
 ## Fork at a point in time
