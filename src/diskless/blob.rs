@@ -348,6 +348,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upload_transport_failures_preserve_retry_kinds_without_logging_details() {
+        use object_store::client::{HttpError, HttpErrorKind};
+        for (provider, expected) in [
+            (HttpErrorKind::Timeout, io::ErrorKind::TimedOut),
+            (HttpErrorKind::Connect, io::ErrorKind::WouldBlock),
+            (HttpErrorKind::Decode, io::ErrorKind::Other),
+        ] {
+            let provider = object_store::Error::Generic {
+                store: "Azure",
+                source: Box::new(HttpError::new(
+                    provider,
+                    io::Error::other("private details"),
+                )),
+            };
+            let error = map_error(provider, "upload failed");
+            assert_eq!(error.kind(), expected);
+            assert_eq!(error.to_string(), "upload failed");
+        }
+    }
+
+    #[test]
     fn emulator_identity_includes_custom_endpoint_and_container() -> io::Result<()> {
         let blob = Blob::open_with(|name| {
             Ok(match name {
