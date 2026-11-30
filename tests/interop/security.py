@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Check a diskless SASL_SSL listener with the stock Java client and librdkafka."""
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+import uuid
+
+import confluent_kafka as kafka
+from librdkafka import start_broker
+
+
+def make_credentials(work):
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=work, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE)
+
+    for ca in ("ca", "untrusted"):
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", f"/CN={ca}",
+                "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", f"{ca}.key", "-out", f"{ca}.pem")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=kbr-test",
+            "-keyout", "server.key", "-out", "server.csr")
+    (work / "server.ext").write_text("subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
+    openssl("x509", "-req", "-in", "server.csr", "-days", "2", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-CAcreateserial", "-extfile", "server.ext", "-out", "server.pem")
+
+    password = secrets.token_hex(24)
+    salt = secrets.token_bytes(32)
+    iterations = 8192
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)
+    client_key = hmac.digest(salted, b"Client Key", "sha256")
+    verifier = {"username": "client", "iterations": iterations}
+    for name, value in (("salt", salt), ("stored_key", hashlib.sha256(client_key).digest()),
+                        ("server_key", hmac.digest(salted, b"Server Key", "sha256"))):
+        verifier[name] = base64.b64encode(value).decode("ascii")
+    credentials = work / "users.json"
+    credentials.write_text(json.dumps([verifier]))
+    credentials.chmod(0o600)
+    return password
+
+
+def rejected(config, reason=None):
+    errors = []
+    client = kafka.Producer({**config, "error_cb": errors.append, "reconnect.backoff.ms": 300})
+    try:
+        client.list_topics(timeout=3)
+    except kafka.KafkaException as failure:
+        errors.append(failure.args[0])
+    else:
+        raise AssertionError("Unexpected metadata access")
+    client.poll(0)  # deliver queued asynchronous transport/authentication diagnostics
+    if reason and not any(error.code() == reason for error in errors):
+        raise AssertionError(f"Expected {reason}, observed {[(e.code(), e.str()) for e in errors]}")
+
+
+def librdkafka_check(work, endpoint, topic, password):
+    config = {
+        "bootstrap.servers": endpoint, "security.protocol": "SASL_SSL",
+        "ssl.ca.location": str(work / "ca.pem"), "ssl.endpoint.identification.algorithm": "https",
+        "sasl.mechanism": "SCRAM-SHA-256", "sasl.username": "client", "sasl.password": password,
+    }
+    producer = kafka.Producer({**config, "enable.idempotence": False, "message.timeout.ms": 8000})
+    delivered = []
+    producer.produce(topic, partition=0, key="librdkafka", value="authenticated",
+                     on_delivery=lambda error, message: delivered.append((error, message.offset())))
+    assert producer.flush(10) == 0 and delivered == [(None, 1)], delivered
+    consumer = kafka.Consumer({**config, "group.id": topic, "enable.auto.commit": False})
+    try:
+        consumer.assign([kafka.TopicPartition(topic, 0, 0)])
+        records = []
+        deadline = time.monotonic() + 15
+        while len(records) < 2 and time.monotonic() < deadline:
+            msg = consumer.poll(0.5)
+            if msg is not None:
+                assert msg.error() is None, msg.error()
+                records.append((msg.offset(), msg.key(), msg.value()))
+        assert records == [(0, b"java", b"authenticated"), (1, b"librdkafka", b"authenticated")], records
+    finally:
+        consumer.close()
+
+    rejected({**config, "sasl.password": "incorrect"}, kafka.KafkaError._AUTHENTICATION)
+    rejected({**config, "ssl.ca.location": str(work / "untrusted.pem")}, kafka.KafkaError._SSL)
+    # A client which trusts the certificate but supplies no SASL exchange must
+    # also be refused metadata. The listener remains reachable throughout.
+    tls_only = {key: value for key, value in config.items() if not key.startswith("sasl.")}
+    rejected({**tls_only, "security.protocol": "SSL"})
+    assert topic in producer.list_topics(timeout=5).topics
+    print("PASS librdkafka SASL_SSL SCRAM-SHA-256 produce/fetch, wrong password, untrusted CA and TLS-only denial")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--broker", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="kbr-scram-") as directory:
+        work = Path(directory)
+        password = make_credentials(work)
+        os.environ.update(KBR_TLS_CERT_FILE=str(work / "server.pem"), KBR_TLS_KEY_FILE=str(work / "server.key"),
+                          KBR_SCRAM_CREDENTIALS_FILE=str(work / "users.json"))
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            endpoint = f"127.0.0.1:{listener.getsockname()[1]}"
+        broker = start_broker(args.broker.resolve(), work, endpoint, "security")
+        try:
+            topic = f"security-{uuid.uuid4().hex}"
+            runner = Path(__file__).resolve().with_name("run.sh")
+            subprocess.run([runner, "tls-scram", endpoint, topic, work], check=True, timeout=120,
+                           env={**os.environ, "KBR_TEST_SCRAM_PASSWORD": password})
+            librdkafka_check(work, endpoint, topic, password)
+        except Exception:
+            print((work / "broker-security.log").read_text(errors="replace"), flush=True)
+            raise
+        finally:
+            broker.kill()
+            broker.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    main()

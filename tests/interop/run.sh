@@ -6,7 +6,7 @@ if [[ $# -ne 4 ]]; then
   exit 2
 fi
 case $1 in
-  write|verify|codec-write|codec-lookup|codec-audit|\
+  write|verify|tls-scram|codec-write|codec-lookup|codec-audit|\
   crash-producer|crash-probe-upload|crash-probe-commit|branch-seed|branch-diverge|branch-audit|\
   groups-seed|groups-classic-commit|groups-classic-audit|groups-consumer-commit|groups-consumer-audit|\
   pit-write|pit-audit|multi-write|multi-audit|partitions-write|partitions-audit) ;;
