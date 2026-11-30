@@ -319,6 +319,26 @@ fn map_error(error: object_store::Error, message: &'static str) -> io::Error {
             io::ErrorKind::PermissionDenied,
             "Azure Blob authentication or authorization failed",
         ),
+        object_store::Error::Generic { source, .. } => {
+            use object_store::client::{HttpError, HttpErrorKind};
+            let mut cause: &(dyn std::error::Error + 'static) = &*source;
+            let kind = loop {
+                if let Some(http) = cause.downcast_ref::<HttpError>() {
+                    break match http.kind() {
+                        HttpErrorKind::Timeout => io::ErrorKind::TimedOut,
+                        HttpErrorKind::Connect
+                        | HttpErrorKind::Interrupted
+                        | HttpErrorKind::Request => io::ErrorKind::WouldBlock,
+                        _ => io::ErrorKind::Other,
+                    };
+                }
+                match cause.source() {
+                    Some(inner) => cause = inner,
+                    None => break io::ErrorKind::Other,
+                }
+            };
+            io::Error::new(kind, message)
+        }
         _ => io::Error::other(message),
     }
 }

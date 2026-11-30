@@ -1,8 +1,9 @@
 //! Payloads become visible only through a committed PostgreSQL manifest entry.
 mod mirror;
+pub(crate) use mirror::MirrorWriter;
 mod packing;
 mod pins;
-pub(crate) use packing::{MAX_BATCHES, OBJECT_TARGET_BYTES, Pending};
+pub(crate) use packing::{MAX_BATCHES, OBJECT_TARGET_BYTES, Pending, pack_linger};
 pub(crate) mod catalog;
 
 use crate::broker::Topic;

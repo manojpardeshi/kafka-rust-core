@@ -16,7 +16,25 @@ pub mod catalog_db {
     // PostgreSQL error details (including a DSN or query parameters) can contain secrets.
     pub fn database_error(err: postgres::Error) -> io::Error {
         let code = err.code().map_or("unavailable", |state| state.code());
-        io::Error::other(format!("diskless PostgreSQL error ({code})"))
+        let kind = if code.starts_with("28") || code == "42501" {
+            io::ErrorKind::PermissionDenied
+        } else if err.is_closed()
+            || code.starts_with("08")
+            || code.starts_with("40")
+            || matches!(
+                code,
+                "55P03" | "57014" | "57P01" | "57P02" | "57P03" | "53300"
+            )
+        {
+            io::ErrorKind::WouldBlock
+        } else if let Some(cause) =
+            std::error::Error::source(&err).and_then(|e| e.downcast_ref::<io::Error>())
+        {
+            cause.kind()
+        } else {
+            io::ErrorKind::Other
+        };
+        io::Error::new(kind, format!("diskless PostgreSQL error ({code})"))
     }
 
     pub fn config(url: &str) -> io::Result<Config> {

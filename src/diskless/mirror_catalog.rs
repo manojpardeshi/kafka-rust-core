@@ -1,5 +1,7 @@
 use super::{Catalog, MAX_PARTITIONS, database_error, seal_committed_roots, valid_name};
 use crate::diskless::mirror::MirrorBatch;
+use postgres::{Client, Transaction};
+use std::collections::BTreeMap;
 use std::io;
 use uuid::Uuid;
 
@@ -7,13 +9,30 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn catalog_error(code: i16) -> io::Error {
-    io::Error::other(format!("diskless mirror catalog error (Kafka {code})"))
-}
-
 impl Catalog {
+    pub(in crate::diskless) fn mirror_session(&self, name: &str) -> io::Result<Client> {
+        let mut session = kafka_rust_core::catalog_db::connect(&self.config)?;
+        let row = session
+            .query_one(
+                "SELECT cluster_id::text, pg_try_advisory_lock(hashtextextended($1, 2))
+             FROM kafka_diskless.cluster WHERE singleton",
+                &[&name],
+            )
+            .map_err(database_error)?;
+        if row.get::<_, &str>(0) != self.cluster_id {
+            return Err(invalid("mirror catalog identity changed"));
+        }
+        if !row.get::<_, bool>(1) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("another mirror worker already holds the lock for topic {name}"),
+            ));
+        }
+        Ok(session)
+    }
     pub(in crate::diskless) fn mirror_positions(
         &self,
+        client: &mut Client,
         name: &str,
         source_cluster: &str,
         source_topic: Uuid,
@@ -36,7 +55,6 @@ impl Catalog {
         {
             return Err(invalid("invalid source partition bounds"));
         }
-        let mut client = self.connection().map_err(catalog_error)?;
         let mut tx = client.transaction().map_err(database_error)?;
         let id = Uuid::new_v4();
         let created = tx
@@ -58,7 +76,7 @@ impl Catalog {
             )
             .map_err(database_error)?;
             tx.commit().map_err(database_error)?;
-            seal_committed_roots(&mut client, &ids);
+            seal_committed_roots(client, &ids);
             return Ok(starts);
         }
 
@@ -109,13 +127,14 @@ impl Catalog {
 
     pub(in crate::diskless) fn mirror_tail(
         &self,
+        client: &mut Client,
         name: &str,
         partition: i32,
     ) -> io::Result<Option<(i64, i32, [u8; 32])>> {
         if self.is_child() {
             return Err(invalid("mirroring requires the root catalog"));
         }
-        let row = self.connection().map_err(catalog_error)?.query_opt(
+        let row = client.query_opt(
             "SELECT p.start_offset,p.next_offset,b.base_offset,b.record_count,b.source_leader_epoch,b.digest
              FROM kafka_diskless.topics t JOIN kafka_diskless.root_partitions p ON p.topic_id=t.id
              LEFT JOIN LATERAL (
@@ -147,77 +166,101 @@ impl Catalog {
 
     pub(in crate::diskless) fn publish_mirror(
         &self,
+        client: &mut Client,
         name: &str,
         source_topic: Uuid,
-        partition: i32,
         key: &str,
-        batches: &[MirrorBatch],
-    ) -> io::Result<i64> {
-        let mut client = self.connection().map_err(catalog_error)?;
+        partitions: &BTreeMap<i32, Vec<MirrorBatch>>,
+    ) -> io::Result<()> {
         let mut tx = client.transaction().map_err(database_error)?;
-        let head = self
-            .head(&mut tx, name, partition, true)
-            .map_err(catalog_error)?;
-        if head.source_topic != Some(source_topic) {
+        // Match the UUID lock order used by ordinary publication and forks.
+        let indices: Vec<_> = partitions.keys().copied().collect();
+        let rows = tx
+            .query(
+                "SELECT p.id,p.partition_index,p.next_offset FROM kafka_diskless.root_partitions p
+             JOIN kafka_diskless.topics t ON t.id=p.topic_id
+             WHERE t.name=$1 AND t.source_topic_id=$2 AND p.partition_index=ANY($3)
+             ORDER BY p.id FOR UPDATE OF p",
+                &[&name, &source_topic, &indices],
+            )
+            .map_err(database_error)?;
+        if rows.len() != partitions.len() {
             return Err(invalid(
                 "partition does not belong to the mirror source topic",
             ));
         }
-        let split = batches.partition_point(|batch| batch.base < head.end);
-        let (prior, fresh) = batches.split_at(split);
-        if let (Some(first), Some(last)) = (prior.first(), prior.last()) {
-            let rows = tx
-                .query(
-                    "SELECT base_offset,digest FROM kafka_diskless.batches
-                 WHERE partition_id=$1 AND base_offset BETWEEN $2 AND $3 ORDER BY base_offset",
-                    &[&head.id, &first.base, &last.base],
-                )
-                .map_err(database_error)?;
-            if last.next > head.end
-                || rows.len() != prior.len()
-                || rows.iter().zip(prior).any(|(row, batch)| {
-                    row.get::<_, i64>(0) != batch.base || row.get::<_, &[u8]>(1) != batch.digest
-                })
-            {
-                return Err(invalid(
-                    "source batches conflict with previously mirrored offsets",
-                ));
-            }
+        let mut touched = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.get(0);
+            let index = row.get::<_, i32>(1);
+            publish_partition(&mut tx, id, row.get(2), key, &partitions[&index])?;
+            touched.push(id);
         }
-        let last = batches
-            .last()
-            .ok_or_else(|| invalid("missing mirror batches"))?;
-        if let Some(first) = fresh.first() {
-            if first.base != head.end {
-                return Err(invalid(format!(
-                    "source offset gap: got {}, expected {}",
-                    first.base, head.end
-                )));
-            }
-            // Every subrange and the new exclusive head commit together. A
-            // retry that overlaps a prior pack publishes only its new suffix.
-            let bases: Vec<_> = fresh.iter().map(|b| b.base).collect();
-            let counts: Vec<_> = fresh.iter().map(|b| b.summary.count).collect();
-            let digests: Vec<_> = fresh.iter().map(|b| b.digest.as_slice()).collect();
-            let sizes: Vec<_> = fresh.iter().map(|b| b.size).collect();
-            let offsets: Vec<_> = fresh.iter().map(|b| b.object_offset).collect();
-            let timestamps: Vec<_> = fresh.iter().map(|b| b.summary.max_timestamp).collect();
-            let epochs: Vec<_> = fresh.iter().map(|b| b.leader_epoch).collect();
-            tx.execute(
+        tx.commit().map_err(database_error)?;
+        seal_committed_roots(client, &touched);
+        Ok(())
+    }
+}
+
+fn publish_partition(
+    tx: &mut Transaction<'_>,
+    id: Uuid,
+    end: i64,
+    key: &str,
+    batches: &[MirrorBatch],
+) -> io::Result<()> {
+    let split = batches.partition_point(|batch| batch.base < end);
+    let (prior, fresh) = batches.split_at(split);
+    if let (Some(first), Some(last)) = (prior.first(), prior.last()) {
+        let rows = tx
+            .query(
+                "SELECT base_offset,digest FROM kafka_diskless.batches
+                 WHERE partition_id=$1 AND base_offset BETWEEN $2 AND $3 ORDER BY base_offset",
+                &[&id, &first.base, &last.base],
+            )
+            .map_err(database_error)?;
+        if last.next > end
+            || rows.len() != prior.len()
+            || rows.iter().zip(prior).any(|(row, batch)| {
+                row.get::<_, i64>(0) != batch.base || row.get::<_, &[u8]>(1) != batch.digest
+            })
+        {
+            return Err(invalid(
+                "source batches conflict with previously mirrored offsets",
+            ));
+        }
+    }
+    let last = batches
+        .last()
+        .ok_or_else(|| invalid("missing mirror batches"))?;
+    if let Some(first) = fresh.first() {
+        if first.base != end {
+            return Err(invalid(format!(
+                "source offset gap: got {}, expected {}",
+                first.base, end
+            )));
+        }
+        // Every subrange and the new exclusive head commit together. A
+        // retry that overlaps a prior pack publishes only its new suffix.
+        let bases: Vec<_> = fresh.iter().map(|b| b.base).collect();
+        let counts: Vec<_> = fresh.iter().map(|b| b.summary.count).collect();
+        let digests: Vec<_> = fresh.iter().map(|b| b.digest.as_slice()).collect();
+        let sizes: Vec<_> = fresh.iter().map(|b| b.size).collect();
+        let offsets: Vec<_> = fresh.iter().map(|b| b.object_offset).collect();
+        let timestamps: Vec<_> = fresh.iter().map(|b| b.summary.max_timestamp).collect();
+        let epochs: Vec<_> = fresh.iter().map(|b| b.leader_epoch).collect();
+        tx.execute(
                 "INSERT INTO kafka_diskless.batches
                  (partition_id,object_key,base_offset,record_count,digest,size_bytes,object_offset,max_timestamp,source_leader_epoch)
                  SELECT $1,$2,b.* FROM unnest($3::bigint[], $4::integer[], $5::bytea[], $6::integer[],
                                               $7::bigint[], $8::bigint[], $9::integer[]) AS b",
-                &[&head.id, &key, &bases, &counts, &digests, &sizes, &offsets, &timestamps, &epochs],
+                &[&id, &key, &bases, &counts, &digests, &sizes, &offsets, &timestamps, &epochs],
             ).map_err(database_error)?;
-            tx.execute(
-                "UPDATE kafka_diskless.root_partitions SET next_offset=$2 WHERE id=$1",
-                &[&head.id, &last.next],
-            )
-            .map_err(database_error)?;
-        }
-        tx.commit().map_err(database_error)?;
-        seal_committed_roots(&mut client, &[head.id]);
-        Ok(last.next)
+        tx.execute(
+            "UPDATE kafka_diskless.root_partitions SET next_offset=$2 WHERE id=$1",
+            &[&id, &last.next],
+        )
+        .map_err(database_error)?;
     }
+    Ok(())
 }

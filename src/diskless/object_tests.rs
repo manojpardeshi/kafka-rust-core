@@ -266,23 +266,33 @@ fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
     let root = Diskless::open(ROOT).unwrap();
     let name = Uuid::new_v4().to_string();
     let source = Uuid::new_v4();
-    let bounds = [(53, 90), (21, 21)];
-    let positions =
-        |id, bounds: &[(i64, i64)]| root.mirror_positions(&name, "upstream", id, bounds);
-    assert_eq!(positions(source, &bounds).unwrap(), [53, 21]);
-    assert_eq!(root.db.start_offset(&name, 0), Ok(53));
-    assert_eq!(root.mirror_tail(&name, 1).unwrap(), None);
-    assert!(positions(Uuid::new_v4(), &bounds).is_err());
+    let bounds = [(53, 90), (21, 40)];
+    let mut worker = root.mirror_writer(&name).unwrap();
+    assert!(!worker.exists().unwrap());
     assert!(
-        root.mirror_positions(&name, "other", source, &bounds)
+        matches!(root.mirror_writer(&name), Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(
+        worker.positions("upstream", source, &bounds).unwrap(),
+        [53, 21]
+    );
+    assert!(worker.exists().unwrap());
+    assert_eq!(root.db.start_offset(&name, 0), Ok(53));
+    assert_eq!(worker.tail(1).unwrap(), None);
+    assert!(
+        worker
+            .positions("upstream", Uuid::new_v4(), &bounds)
             .is_err()
     );
-    assert!(positions(source, &bounds[..1]).is_err());
+    assert!(worker.positions("other", source, &bounds).is_err());
+    assert!(worker.positions("upstream", source, &bounds[..1]).is_err());
     assert!(root.db.check_writable(&name, 0).is_err());
     let ordinary = Uuid::new_v4().to_string();
     root.create(&ordinary, 1, false).unwrap();
     assert!(
-        root.mirror_positions(&ordinary, "upstream", source, &[(0, 1)])
+        root.mirror_writer(&ordinary)
+            .unwrap()
+            .positions("upstream", source, &[(0, 1)])
             .is_err()
     );
 
@@ -293,17 +303,29 @@ fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
         data[12..16].copy_from_slice(&7i32.to_be_bytes());
         Bytes::from(data)
     };
-    let append =
-        |base, batches: &[Bytes]| root.mirror_append_batches(&name, source, 0, base, batches);
     let a = raw(53, 1);
     let b = raw(54, 2);
     let c = raw(55, 3);
-    assert!(append(53, &[a.clone(), c.clone()]).is_err());
+    let other = raw(21, 4);
+    assert!(
+        worker
+            .append(source, &[(0, 53, a.clone()), (0, 54, c.clone())])
+            .is_err()
+    );
     assert_eq!(root.end_offset(&name, 0), Ok(53));
-    assert_eq!(append(53, &[a.clone(), b.clone()]).unwrap(), 55);
+    // Interleaving partitions keeps one object and distinct byte subranges.
+    let first = [
+        (0, 53, a.clone()),
+        (1, 21, other.clone()),
+        (0, 54, b.clone()),
+    ];
+    worker.append(source, &first).unwrap();
     let refs = root.db.visible_refs(&name, 0, 53, 4096).unwrap().2;
+    let second_partition = root.db.visible_refs(&name, 1, 21, 4096).unwrap().2;
+    assert_eq!(refs[0].key, second_partition[0].key);
+    assert_eq!(second_partition[0].object_offset, a.len() as i64);
     assert_eq!(refs[0].key, refs[1].key);
-    assert_eq!(refs[1].object_offset, a.len() as i64);
+    assert_eq!(refs[1].object_offset, (a.len() + other.len()) as i64);
     // An ordinary broker that was already running during migration has no
     // application-level mirror check. Its old-style manifest must also fail.
     let legacy = root.db.connection().unwrap().execute(
@@ -317,20 +339,50 @@ fn mirror_packs_publish_exact_offsets_and_fence_conflicting_retries() {
         legacy.unwrap_err().as_db_error().unwrap().message(),
         "writer does not own this root partition"
     );
-    assert!(append(54, &[raw(54, 99), c.clone()]).is_err());
+    // A conflicting retry in either partition rolls back the entire pack.
+    assert!(
+        worker
+            .append(
+                source,
+                &[
+                    (1, 22, raw(22, 5)),
+                    (0, 54, raw(54, 99)),
+                    (0, 55, c.clone())
+                ]
+            )
+            .is_err()
+    );
     assert_eq!(root.end_offset(&name, 0), Ok(55));
-    assert!(append(56, &[raw(56, 4)]).is_err());
-    assert_eq!(append(54, &[b.clone(), c.clone()]).unwrap(), 56);
-    assert_eq!(append(54, &[b, c.clone()]).unwrap(), 56);
+    assert_eq!(root.end_offset(&name, 1), Ok(22));
+    assert!(worker.append(source, &[(0, 56, raw(56, 4))]).is_err());
+    let overlap = [(0, 54, b.clone()), (0, 55, c.clone())];
+    worker.append(source, &overlap).unwrap();
+
+    // Model a lost acknowledgement. A replacement worker locks the same topic,
+    // reloads durable heads and can replay the pack without advancing them.
+    drop(worker);
+    let mut worker = root.mirror_writer(&name).unwrap();
+    worker.append(source, &overlap).unwrap();
     let stored = root.db.visible_refs(&name, 0, 55, 4096).unwrap().2;
-    assert_eq!(stored[0].object_offset, a.len() as i64);
+    assert_eq!(stored[0].object_offset, b.len() as i64);
     assert_eq!(stored[0].digest, <[u8; 32]>::from(Sha256::digest(&c)));
-    assert_eq!(positions(source, &bounds).unwrap(), [56, 21]);
-    assert!(positions(source, &[(57, 90), (21, 21)]).is_err());
-    assert!(positions(source, &[(53, 55), (21, 21)]).is_err());
+    assert_eq!(
+        worker.positions("upstream", source, &bounds).unwrap(),
+        [56, 22]
+    );
+    assert!(
+        worker
+            .positions("upstream", source, &[(57, 90), (21, 22)])
+            .is_err()
+    );
+    assert!(
+        worker
+            .positions("upstream", source, &[(53, 55), (21, 22)])
+            .is_err()
+    );
     assert_eq!(retain_partition(&url, ROOT, &name, 0, 56).unwrap(), 56);
     assert_eq!(
-        root.mirror_tail(&name, 0).unwrap(),
+        worker.tail(0).unwrap(),
         Some((55, 7, Sha256::digest(&c).into()))
     );
 }
