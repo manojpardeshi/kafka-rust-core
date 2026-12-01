@@ -24,11 +24,15 @@ path = "src/main.rs"
 name = "kbr"
 path = "src/bin/kbr.rs"
 
+[profile.release]
+panic = "unwind"
+
 [features]
 diskless-crash-tests = []
 
 [dependencies]
 base64 = "0.22"
+ring = "0.17"
 rsasl = { version = "2.3", default-features = false, features = ["config_builder", "provider", "scram-sha-2"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
