@@ -28,6 +28,8 @@ path = "src/bin/kbr.rs"
 diskless-crash-tests = []
 
 [dependencies]
+prometheus = { version = "0.14", default-features = false }
+tiny_http = "0.12"
 r2d2 = "0.8"
 futures-util = "0.3"
 object_store = { version = "0.13", default-features = false, features = ["azure"] }

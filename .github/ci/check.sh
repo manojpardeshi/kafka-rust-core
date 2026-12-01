@@ -136,8 +136,9 @@ tests/interop/branch-groups.sh both
 stage 'librdkafka codecs, packed writes, group isolation, retention and fetch wakeups'
 python3 -m venv "$work/python"
 export KAFKA_TEST_PYTHON="$work/python/bin/python"
-"$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2
+"$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2 prometheus-client==0.22.1
 cargo build --release --locked --bins
+"$KAFKA_TEST_PYTHON" tests/interop/metrics.py --bin-dir target/release
 for codec in none gzip snappy lz4 zstd; do
   "$KAFKA_TEST_PYTHON" tests/interop/librdkafka.py --broker target/release/kafka-broker --compression "$codec"
 done
