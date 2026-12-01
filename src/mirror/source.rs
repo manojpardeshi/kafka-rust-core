@@ -710,7 +710,10 @@ fn exchange<T: Decodable>(
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let size = i32::from_be_bytes(size) as usize;
-    let limit = if matches!(api, ApiKey::SaslAuthenticate | ApiKey::SaslHandshake) {
+    let limit = if matches!(
+        api,
+        ApiKey::ApiVersions | ApiKey::SaslAuthenticate | ApiKey::SaslHandshake
+    ) {
         64 * 1024
     } else {
         MAX_FRAME

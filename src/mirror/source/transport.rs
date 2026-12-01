@@ -2,8 +2,8 @@
 use super::{check_error, connect, encode_request, exchange, time_left};
 use bytes::Bytes;
 use kafka_protocol::messages::{
-    ApiKey, SaslAuthenticateRequest, SaslAuthenticateResponse, SaslHandshakeRequest,
-    SaslHandshakeResponse,
+    ApiKey, ApiVersionsRequest, ApiVersionsResponse, SaslAuthenticateRequest,
+    SaslAuthenticateResponse, SaslHandshakeRequest, SaslHandshakeResponse,
 };
 use kafka_protocol::protocol::StrBytes;
 use rsasl::prelude::{Mechname, SASLClient, SASLConfig};
@@ -170,6 +170,16 @@ impl Credentials {
             Self::Plain(_) => "PLAIN",
             Self::Scram(name, _) => name,
         };
+        // Identify the client before SASL (KIP-511), including when the
+        // bootstrap service and advertised partition endpoints differ.
+        let versions = ApiKey::ApiVersions;
+        let version_request = ApiVersionsRequest::default()
+            .with_client_software_name(StrBytes::from_static_str("kbr-mirror"))
+            .with_client_software_version(StrBytes::from_static_str(env!("CARGO_PKG_VERSION")));
+        let frame = encode_request(versions, 3, -4, &version_request)?;
+        let response: ApiVersionsResponse = exchange(conn, &frame, versions, 3, -4, deadline)?;
+        check_error("ApiVersions", response.error_code)?;
+
         let api = ApiKey::SaslHandshake;
         let request =
             SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str(name));

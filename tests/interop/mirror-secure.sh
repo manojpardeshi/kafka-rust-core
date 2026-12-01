@@ -27,8 +27,10 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=unrelated-fixture-ca
     -keyout "$MIRROR_CERT_DIR/wrong.key" -out "$MIRROR_CERT_DIR/wrong.crt" 2>/dev/null
 chmod 644 "$MIRROR_CERT_DIR/server.p12"
 compose up -d --wait kafka-source postgres azurite
-compose exec -T kafka-source /opt/kafka/bin/kafka-configs.sh \
-    --bootstrap-server kafka-source:9092 --command-config /etc/kafka/mirror-seeder.properties \
-    --alter --entity-type users --entity-name mirror \
-    --add-config 'SCRAM-SHA-256=[iterations=8192,password=mirror-demo-only],SCRAM-SHA-512=[iterations=8192,password=mirror-demo-only]'
+for mechanism in SCRAM-SHA-256 SCRAM-SHA-512; do
+    compose exec -T kafka-source /opt/kafka/bin/kafka-configs.sh \
+        --bootstrap-server kafka-source:9092 --command-config /etc/kafka/mirror-seeder.properties \
+        --alter --entity-type users --entity-name mirror \
+        --add-config "$mechanism=[iterations=8192,password=mirror-demo-only]"
+done
 compose run --rm --no-deps --build --entrypoint python3 demo -u /opt/interop/mirror-secure.py
