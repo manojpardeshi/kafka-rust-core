@@ -22,17 +22,19 @@ The broker writes no local partition files in this mode. Preserve the PostgreSQL
 
 ### Authenticate Kafka clients with TLS and SCRAM
 
-In a source build, set all three variables below to require `SASL_SSL` with `SCRAM-SHA-256` on **every Kafka listener** in the broker process, including branch listeners. The default local demo uses plaintext when all three are unset. A partial configuration stops startup. Use a server certificate whose subject alternative names include each advertised hostname, and a PEM private key readable by the broker service account.
+In a source build, set all three variables below to require `SASL_SSL` with `SCRAM-SHA-256` on **every Kafka listener** in the broker process, including branch listeners. The default local demo uses plaintext when all three are unset. A partial configuration stops startup. Use `--require-security` on deployed brokers to stop startup even when all three settings are absent. Use a server certificate whose subject alternative names include each advertised hostname, and an **unencrypted** PEM private key readable by the broker service account.
 
 ```sh
 python3 tools/create-scram-users.py /etc/kbr/users.json replay-client
 export KBR_TLS_CERT_FILE=/etc/kbr/broker-chain.pem
 export KBR_TLS_KEY_FILE=/etc/kbr/broker-key.pem
 export KBR_SCRAM_CREDENTIALS_FILE=/etc/kbr/users.json
-kafka-broker --diskless --listen 0.0.0.0:9093 --advertise kafka.example.com:9093
+kafka-broker --require-security --diskless --listen 0.0.0.0:9093 --advertise kafka.example.com:9093
 ```
 
-Run the Python command as the service account or give it ownership of the generated file. The tool prompts for a password per username and creates a mode-0600 file containing salted SCRAM verifiers. To rotate credentials or certificates, prepare replacement files, replace them and restart the process. Each authenticated user can access the topics served by a listener. Per-user topic and branch ACLs are future work. The separate administrative endpoint uses its own token. Mirror worker connections to upstream Kafka have their own settings.
+Run the Python command as the service account or give it ownership of the generated file. Usernames cannot contain commas or equals signs. The tool prompts for a password per username and creates a mode-0600 file containing salted SCRAM verifiers. To rotate credentials or certificates, prepare replacement files, replace them and restart the process. All SCRAM users have the same Kafka permissions on every branch this process serves. Each can produce, fetch, create topics, and use any consumer group wherever the branch supports that operation. The mirrored root still rejects ordinary Produce. Per-user topic, group and branch ACLs are future work. The separate administrative endpoint uses its own token. In this version the mirror worker’s upstream Kafka connection is unencrypted, including when it uses SASL/PLAIN. Listener TLS protects the client-to-Kbr connection.
+
+Each secure listener admits up to 16 pending logins, with a 10-second deadline from accept through TLS and SCRAM, and up to 128 established connections. Failed logins are briefly delayed and logged with the peer address and the claimed username when available.
 
 For the Java client, use the following properties with a PEM CA file and your actual credential. Protect the client configuration file.
 
@@ -73,7 +75,7 @@ export KAFKA_AZURE_ENDPOINT="https://${KAFKA_AZURE_ACCOUNT}.blob.core.windows.ne
 # For a user-assigned identity, also set KAFKA_AZURE_CLIENT_ID to its client ID.
 ```
 
-Apply these settings to each process that opens the Blob store. The SDK requests storage tokens from the VM instance metadata service. This slice accepts the account's canonical public-Azure Blob endpoint for bearer tokens. The catalog retains its existing store identity when you switch authentication methods for the same account, endpoint and container. Local tests exercise token requests for both VM identity types against a mock metadata service. For the live gate, point `KAFKA_POSTGRES_URL` at the disposable catalog, apply the identity environment above and run the same `tests/interop/security.py` command on the VM. It produces over TLS, kills and restarts the broker, then reads the original record at offset 0 and the next write at offset 1. This live Azure gate is pending.
+Apply these settings to each process that opens the Blob store. The SDK requests storage tokens from the VM instance metadata service. This slice accepts the account's canonical public-Azure Blob endpoint for bearer tokens. The catalog retains its existing store identity when you switch authentication methods for the same account, endpoint and container. Local tests exercise token requests for both VM identity types against a mock metadata service. For the live gate, point `KAFKA_POSTGRES_URL` at the disposable catalog, apply the identity environment above and run the same `tests/interop/security.py` command on the VM. It produces over TLS, kills and restarts the broker, then reads the original record at offset 0 and the next write at offset 1. For qualification on the benchmark VM, use a dedicated account with shared-key access disabled. Confirm `allowSharedKeyAccess` is `false` before each run. First unset `KAFKA_AZURE_CLIENT_ID` to test the system-assigned identity. Then set it to the client ID of the user-assigned identity attached to the same VM and repeat the test with a fresh topic. Grant both principals container-scoped access and retain each run’s offsets separately. Both live checks are pending.
 
 ### Mirror a topic from Apache Kafka
 

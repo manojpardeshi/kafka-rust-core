@@ -830,6 +830,7 @@ dependencies = [
  "object_store",
  "postgres",
  "r2d2",
+ "ring",
  "rsasl",
  "rustls",
  "serde",

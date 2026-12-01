@@ -18,6 +18,8 @@ def main():
     args = parser.parse_args()
     if not all(args.usernames) or len(set(args.usernames)) != len(args.usernames):
         parser.error("usernames must be nonempty and unique")
+    if any("," in name or "=" in name for name in args.usernames):
+        parser.error("usernames cannot contain a comma or equals sign")
     entries = []
     for name in args.usernames:
         password = getpass.getpass(f"Password for {name}: ")

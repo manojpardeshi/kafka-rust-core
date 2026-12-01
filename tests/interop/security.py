@@ -119,6 +119,15 @@ def main():
             env=partial, capture_output=True, timeout=5, check=False,
         )
         assert rejected_start.returncode != 0 and b"KBR_SCRAM_CREDENTIALS_FILE" in rejected_start.stderr
+        require = [args.broker.resolve(), "--require-security", "--listen", endpoint, "--data-dir", work / "required"]
+        without_files = {k: v for k, v in os.environ.items()
+                         if k not in ("KBR_TLS_CERT_FILE", "KBR_TLS_KEY_FILE", "KBR_SCRAM_CREDENTIALS_FILE")}
+        missing = subprocess.run(require, env=without_files, capture_output=True, timeout=5)
+        assert missing.returncode != 0 and b"KBR_TLS_CERT_FILE" in missing.stderr
+        for name in ("KBR_TLS_CERT_FILE", "KBR_TLS_KEY_FILE", "KBR_SCRAM_CREDENTIALS_FILE"):
+            path = str(work / f"missing-{name}")
+            bad_path = subprocess.run(require, env={**os.environ, name: path}, capture_output=True, timeout=5)
+            assert bad_path.returncode != 0 and path.encode() in bad_path.stderr
         broker = start_broker(args.broker.resolve(), work, endpoint, "security")
         try:
             topic = f"security-{uuid.uuid4().hex}"
@@ -131,6 +140,10 @@ def main():
             assert broker.wait(timeout=5) == -9
             broker = start_broker(args.broker.resolve(), work, endpoint, "security-restarted")
             librdkafka_check(work, endpoint, topic, password)
+            audit = (work / "broker-security-restarted.log").read_text(errors="replace")
+            assert any('login failed peer=127.0.0.1:' in line and 'username="client"' in line
+                       for line in audit.splitlines()), "missing SCRAM rejection audit"
+            assert password not in audit, "credentials appeared in broker log"
             print("PASS authenticated records at offsets 0 and 1 after broker restart", flush=True)
         except Exception:
             for log in sorted(work.glob("broker-*.log")):
