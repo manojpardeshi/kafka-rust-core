@@ -2,6 +2,7 @@
 """Check a diskless SASL_SSL listener with the stock Java client and librdkafka."""
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import ssl
 import subprocess
 import tempfile
 import time
@@ -45,6 +47,18 @@ def make_credentials(work):
     credentials.write_text(json.dumps([verifier]))
     credentials.chmod(0o600)
     return password
+
+
+def check_idle_login(work, endpoint):
+    host, port = endpoint.split(":")
+    context = ssl.create_default_context(cafile=work / "ca.pem")
+    with socket.create_connection((host, int(port)), timeout=3) as tcp:
+        with context.wrap_socket(tcp, server_hostname=host) as login:
+            # Hold one ordinary TLS connection before its Kafka login. An
+            # authenticated Java client exercises the same listener concurrently.
+            login.settimeout(13)
+            assert login.recv(1) == b"", "logged-out connection stayed open"
+    print("PASS idle TLS login expired while the listener served another client", flush=True)
 
 
 def rejected(config, reason=None):
@@ -87,6 +101,7 @@ def librdkafka_check(work, endpoint, topic, password):
         consumer.close()
 
     rejected({**config, "sasl.password": "incorrect"}, kafka.KafkaError._AUTHENTICATION)
+    rejected({**config, "sasl.username": "unconfigured"}, kafka.KafkaError._AUTHENTICATION)
     rejected({**config, "ssl.ca.location": str(work / "untrusted.pem")}, kafka.KafkaError._SSL)
     # The certificate covers the IP address only. Reaching the same listener
     # as localhost with the trusted CA must fail hostname validation.
@@ -132,8 +147,11 @@ def main():
         try:
             topic = f"security-{uuid.uuid4().hex}"
             runner = Path(__file__).resolve().with_name("run.sh")
-            subprocess.run([runner, "tls-scram", endpoint, topic, work], check=True, timeout=120,
-                           env={**os.environ, "KBR_TEST_SCRAM_PASSWORD": password})
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                idle = pool.submit(check_idle_login, work, endpoint)
+                subprocess.run([runner, "tls-scram", endpoint, topic, work], check=True, timeout=120,
+                               env={**os.environ, "KBR_TEST_SCRAM_PASSWORD": password})
+                idle.result()
             # Reopen both clients and storage on a fresh broker. Reading Java's
             # offset 0 through librdkafka now exercises the cold Blob read path.
             broker.kill()
