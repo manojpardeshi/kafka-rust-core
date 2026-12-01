@@ -91,7 +91,27 @@ kbr branch create replay --from prod --topic orders
 kafka-broker --diskless --branch replay --listen 127.0.0.1:29092
 ```
 
-For an isolated Kafka listener configured for `SASL_PLAINTEXT` and the PLAIN mechanism, supply `KBR_MIRROR_SASL_USERNAME` and `KBR_MIRROR_SASL_PASSWORD` in the worker’s environment. This mode sends the credentials over an unencrypted connection. The Compose demo uses a private Docker network and disposable credentials. Omitting both variables selects ordinary Kafka plaintext. [Run the mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
+For a TLS-protected source, set the protocol and mechanism explicitly. Use the hostname from the source provider as the bootstrap address. Kbr verifies both the bootstrap certificate and each advertised broker's certificate against its own hostname. It authenticates again on each new connection.
+
+```sh
+export KBR_MIRROR_SECURITY_PROTOCOL=SASL_SSL
+export KBR_MIRROR_SASL_MECHANISM=SCRAM-SHA-512
+export KBR_MIRROR_SASL_USERNAME=mirror
+# Supply KBR_MIRROR_SASL_PASSWORD from your secret store.
+# For a private CA, also set KBR_MIRROR_TLS_CA_FILE to its PEM bundle.
+kafka-broker mirror --source "$APACHE_BOOTSTRAP" --topic orders
+```
+
+| Upstream setting | Supported values |
+| --- | --- |
+| `KBR_MIRROR_SECURITY_PROTOCOL` | `SSL` for TLS-only or `SASL_SSL` for authenticated TLS. The local Compose demo uses `SASL_PLAINTEXT`, and an unconfigured worker uses plain TCP. |
+| `KBR_MIRROR_SASL_MECHANISM` | `SCRAM-SHA-256`, `SCRAM-SHA-512` or `PLAIN` for authenticated TLS. The default SASL mechanism is `PLAIN`. |
+| `KBR_MIRROR_TLS_CA_FILE` | PEM trust bundle. Omit it to use the operating system trust store. |
+| `KBR_MIRROR_SASL_USERNAME`, `KBR_MIRROR_SASL_PASSWORD` | Both are required for SASL. Supplying only the credential pair preserves the existing isolated demo's unencrypted SASL/PLAIN behavior. |
+
+The source transport is tested against stock Apache Kafka 4.4.0. For Amazon MSK's SCRAM option use SHA-512. Confluent Cloud API keys and Azure Event Hubs connection strings use PLAIN over TLS. With Event Hubs, the SAS username is the literal `$ConnectionString`. [MSK SCRAM limitations](https://docs.aws.amazon.com/msk/latest/developerguide/msk-password-limitations.html) · [Confluent Cloud client settings](https://docs.confluent.io/cloud/current/cp-component/clients-cloud-config.html) · [Event Hubs client settings](https://learn.microsoft.com/en-us/azure/event-hubs/apache-kafka-configurations)
+
+Live vendor qualification is pending. In addition to authentication, the mirror needs the Metadata, DescribeConfigs, ListOffsets and Fetch versions implemented here, stable topic IDs, and the source characteristics described below. The local stock Kafka proof uses the separate bootstrap and advertised hostnames and checks credentials, hostname matching and CA trust. Run `tests/interop/mirror-secure.sh` from a source checkout with Docker Compose. [Local mirror demo](../README.md#try-a-writable-fork-of-an-apache-kafka-topic)
 
 On first use, the worker probes each partition at Kafka’s earliest offset before creating the mirror topic in PostgreSQL. A full first batch keeps its original base offset. If retention or `DeleteRecords` has removed part of that batch, the worker skips the records left in it. For example, a batch at offsets 2–3 with a source log start of 3 gives a mirror start of 4. An empty partition starts at its source end offset. Existing mirrors always resume from their durable heads. If the source deletes unread offsets, the worker reports a retention gap.
 

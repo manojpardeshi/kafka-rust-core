@@ -832,6 +832,7 @@ dependencies = [
  "r2d2",
  "rsasl",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
