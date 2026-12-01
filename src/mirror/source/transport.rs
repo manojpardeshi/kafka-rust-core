@@ -188,18 +188,15 @@ impl Credentials {
                 let mut output = Vec::new();
                 session.step(None, &mut output).map_err(|_| auth_error())?;
                 let challenge = token(conn, output.into(), -2, deadline)?;
-                let iterations = std::str::from_utf8(&challenge)
-                    .ok()
-                    .and_then(|s| s.split(',').find_map(|v| v.strip_prefix("i=")))
-                    .and_then(|v| v.parse::<u32>().ok());
-                if !iterations.is_some_and(|i| (4096..=1_000_000).contains(&i)) {
-                    return Err(auth_error());
-                }
+                validate_challenge(&challenge)?;
                 let mut output = Vec::new();
                 session
                     .step(Some(&challenge), &mut output)
                     .map_err(|_| auth_error())?;
                 let proof = token(conn, output.into(), -3, deadline)?;
+                if !proof.starts_with(b"v=") || proof.len() <= 2 {
+                    return Err(auth_error());
+                }
                 // Verify the server signature before issuing Metadata/Fetch.
                 let state = session
                     .step(Some(&proof), &mut io::sink())
@@ -211,6 +208,29 @@ impl Credentials {
         }
         Ok(())
     }
+}
+
+// Validate Kafka's required server-first fields before passing them to the
+// mechanism. Bound the PBKDF2 cost independently of the network timeout.
+fn validate_challenge(challenge: &[u8]) -> io::Result<()> {
+    let mut fields = std::str::from_utf8(challenge)
+        .map_err(|_| auth_error())?
+        .split(',');
+    for attr in ["r=", "s=", "i="] {
+        let value = fields
+            .next()
+            .and_then(|field| field.strip_prefix(attr))
+            .filter(|v| !v.is_empty())
+            .ok_or_else(auth_error)?;
+        if attr == "i="
+            && !value
+                .parse::<u32>()
+                .is_ok_and(|i| (4096..=1_000_000).contains(&i))
+        {
+            return Err(auth_error());
+        }
+    }
+    Ok(())
 }
 
 fn token(conn: &mut Connection, payload: Bytes, id: i32, deadline: Instant) -> io::Result<Bytes> {
