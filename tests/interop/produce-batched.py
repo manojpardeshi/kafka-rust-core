@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure one async producer from first enqueue through the last acknowledgement."""
+"""Measure burst throughput and paced producer delivery latency."""
 import argparse
 import json
 import math
@@ -24,29 +24,40 @@ def catalog_summary(topic):
             SELECT b.base_offset, b.record_count, b.object_key, p.partition_index,
                    b.base_offset + b.record_count AS end_offset,
                    lag(b.base_offset + b.record_count, 1, 0::bigint)
-                       OVER (ORDER BY b.base_offset) AS previous_end
+                       OVER (PARTITION BY p.partition_index ORDER BY b.base_offset) AS previous_end
             FROM kafka_diskless.batches b
             JOIN kafka_diskless.root_partitions p ON p.id = b.partition_id
             JOIN kafka_diskless.topics t ON t.id = p.topic_id
             WHERE t.name = %s
         )
-        SELECT count(*), coalesce(sum(record_count), 0), count(DISTINCT object_key),
-               coalesce(min(base_offset), -1), coalesce(max(end_offset), 0) - 1,
-               count(*) FILTER (WHERE base_offset != previous_end OR partition_index != 0)
-        FROM ranges
+        SELECT partition_index, count(*), coalesce(sum(record_count), 0),
+               coalesce(min(base_offset), -1),
+               coalesce(max(end_offset), 0) - 1,
+               count(*) FILTER (WHERE base_offset != previous_end)
+        FROM ranges GROUP BY partition_index ORDER BY partition_index
     """
     try:
         with psycopg.connect(os.environ["KAFKA_POSTGRES_URL"]) as conn:
-            return conn.execute(query, (topic,)).fetchone()
+            rows = conn.execute(query, (topic,)).fetchall()
+            objects = conn.execute("""
+                SELECT count(DISTINCT b.object_key) FROM kafka_diskless.batches b
+                JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id
+                JOIN kafka_diskless.topics t ON t.id=p.topic_id WHERE t.name=%s
+            """, (topic,)).fetchone()[0]
+            return rows, objects
     except psycopg.Error as exc:
         raise RuntimeError(f"catalog verification failed (SQLSTATE {exc.sqlstate})") from None
 
 
-def measure(endpoint, count, size):
+def nearest_rank_ms(samples, fraction):
+    return samples[math.ceil(len(samples) * fraction) - 1] * 1000
+
+
+def measure(endpoint, count, size, *, partitions=1, rate=None, profile="default"):
     topic = "batched-" + uuid.uuid4().hex
     admin = AdminClient({"bootstrap.servers": endpoint})
-    admin.create_topics([NewTopic(topic, 1, 1)])[topic].result(15)
-    offsets = []
+    admin.create_topics([NewTopic(topic, partitions, 1)])[topic].result(15)
+    offsets = [[] for _ in range(partitions)]
     latencies = []
     errors = []
     snapshots = []
@@ -55,11 +66,12 @@ def measure(endpoint, count, size):
         if error:
             errors.append(str(error))
         else:
-            offsets.append(message.offset())
-            # librdkafka measures produce() through broker acknowledgement.
-            latency = message.latency()
-            if latency is not None and math.isfinite(latency) and latency >= 0:
-                latencies.append(latency)
+            offsets[message.partition()].append(message.offset())
+            if rate is not None:
+                # librdkafka measures produce() through broker acknowledgement.
+                latency = message.latency()
+                if latency is not None and math.isfinite(latency) and latency >= 0:
+                    latencies.append(latency)
 
     def statistics_callback(raw):
         stats = json.loads(raw)
@@ -67,35 +79,42 @@ def measure(endpoint, count, size):
         requests = sum(b.get("req", {}).get("Produce", 0) for b in stats["brokers"].values())
         snapshots.append((requests, stats["txmsgs"]))
 
-    producer = Producer({
+    config = {
         "bootstrap.servers": endpoint, "enable.idempotence": True, "acks": "all",
-        "max.in.flight.requests.per.connection": 5, "linger.ms": 10,
-        "batch.size": 65536, "compression.type": "none", "message.timeout.ms": 60000,
+        "max.in.flight.requests.per.connection": 5,
+        "compression.type": "none", "message.timeout.ms": 60000,
         "statistics.interval.ms": 100, "stats_cb": statistics_callback,
-    })
+    }
+    if profile == "tuned":
+        config.update({"batch.size": 1_048_576, "linger.ms": 20})
+    producer = Producer(config)
     producer.list_topics(topic, timeout=15)
     value = b"x" * size
     started = time.monotonic()
-    for _ in range(count):
+    for index in range(count):
+        if rate is not None:
+            target = started + index / rate
+            while (delay := target - time.monotonic()) > 0:
+                producer.poll(min(delay, 0.01))
         while True:
             try:
-                producer.produce(topic, partition=0, value=value, on_delivery=delivered)
+                producer.produce(topic, partition=index % partitions, value=value,
+                                 on_delivery=delivered)
                 break
             except BufferError:
                 producer.poll(0.01)
         producer.poll(0)
+    enqueue_seconds = time.monotonic() - started
     remaining = producer.flush(65)
     elapsed = time.monotonic() - started
-    if remaining or errors or offsets != list(range(count)):
+    expected_counts = [(count + partitions - 1 - p) // partitions for p in range(partitions)]
+    if remaining or errors or any(sorted(actual) != list(range(expected))
+                                   for actual, expected in zip(offsets, expected_counts)):
         raise RuntimeError(f"delivery verification failed: pending={remaining}, "
-                           f"acknowledged={len(offsets)}, first_error={errors[:1]}, "
-                           f"first_offsets={offsets[:5]}")
-    if len(latencies) != count:
+                           f"acknowledged={[len(x) for x in offsets]}, expected={expected_counts}, "
+                           f"first_error={errors[:1]}")
+    if rate is not None and len(latencies) != count:
         raise RuntimeError(f"delivery latency verification failed: samples={len(latencies)}, {count=}")
-    latencies.sort()
-    # Use nearest-rank percentiles, including for one-record smoke runs.
-    p50_ms = latencies[(count * 50 + 99) // 100 - 1] * 1000
-    p99_ms = latencies[(count * 99 + 99) // 100 - 1] * 1000
 
     # Flush counts acknowledged messages. A subsequent client statistics snapshot
     # supplies the wire request count, including any Produce retries.
@@ -109,18 +128,35 @@ def measure(endpoint, count, size):
     if requests <= 0 or transmitted < count:
         raise RuntimeError(f"incomplete producer statistics: {requests=} {transmitted=}")
 
-    batches, stored, objects, first_offset, last_offset, invalid = catalog_summary(topic)
-    if stored != count or batches <= 0 or first_offset != offsets[0] or last_offset != offsets[-1] or invalid:
-        raise RuntimeError(f"catalog verification failed: {stored=}, {batches=}, {count=}, "
-                           f"{first_offset=}, {last_offset=}, invalid_batches={invalid}")
-    return {"records": count, "seconds": elapsed, "records_per_s": count / elapsed,
+    rows, objects = catalog_summary(topic)
+    if len(rows) != partitions:
+        raise RuntimeError(f"catalog has {len(rows)} partitions, expected {partitions}")
+    batches = 0
+    for index, row in enumerate(rows):
+        partition, batch_count, stored, first, last, invalid = row
+        batches += batch_count
+        if (partition != index or stored != expected_counts[index] or first != 0
+                or last != expected_counts[index] - 1 or invalid):
+            raise RuntimeError(f"catalog verification failed for partition {index}: {row}, "
+                               f"expected records={expected_counts[index]}")
+    result = {"mode": "steady" if rate is not None else "burst", "profile": profile,
+            "topic": topic, "partitions": partitions, "records": count,
+            "seconds": elapsed, "enqueue_seconds": enqueue_seconds,
+            "records_per_s": count / elapsed,
             "payload_MB_per_s": count * size / 1_000_000 / elapsed,
             "produce_requests": requests, "record_batches": batches, "packed_objects": objects,
             "records_per_request": count / requests, "records_per_batch": count / batches,
-            "delivery_latency_samples": len(latencies), "delivery_latency_p50_ms": p50_ms,
-            "delivery_latency_p99_ms": p99_ms, "delivered_first_offset": offsets[0],
-            "delivered_last_offset": offsets[-1], "catalog_first_offset": first_offset,
-            "catalog_last_offset": last_offset}
+            "delivered_offsets_by_partition": [len(x) for x in offsets],
+            "catalog_last_offsets_by_partition": [row[4] for row in rows]}
+    if rate is not None:
+        latencies.sort()
+        result.update({"target_records_per_s": rate,
+                       "offered_records_per_s": count / enqueue_seconds,
+                       "delivery_latency_samples": len(latencies),
+                       "delivery_latency_p50_ms": nearest_rank_ms(latencies, .5),
+                       "delivery_latency_p99_ms": nearest_rank_ms(latencies, .99),
+                       "delivery_latency_p99_9_ms": nearest_rank_ms(latencies, .999)})
+    return result
 
 
 def main():
@@ -129,26 +165,67 @@ def main():
     parser.add_argument("--records", type=int, default=16384)
     parser.add_argument("--record-bytes", type=int, default=1024)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--partitions", type=int, default=1)
+    parser.add_argument("--rate", type=int, help="pace records per second and report delivery latency")
+    parser.add_argument("--duration", type=int, default=60, help="seconds for --rate")
+    parser.add_argument("--profile", choices=("default", "tuned"), default="default")
+    parser.add_argument("--suite", action="store_true", help="burst, steady, sustained, six-partition runs")
+    parser.add_argument("--sustained-rate", type=int, default=1000)
+    parser.add_argument("--steady-seconds", type=int, default=60)
+    parser.add_argument("--sustained-seconds", type=int, default=300)
     args = parser.parse_args()
-    if min(args.records, args.record_bytes, args.repeats) <= 0:
-        parser.error("records, record-bytes and repeats must be positive")
+    if min(args.records, args.record_bytes, args.repeats, args.partitions, args.duration,
+           args.sustained_rate, args.steady_seconds, args.sustained_seconds) <= 0:
+        parser.error("counts, rates and durations must be positive")
+    if args.rate is not None and args.rate <= 0:
+        parser.error("rate must be positive")
+    if args.suite and args.rate is not None:
+        parser.error("choose either --suite or --rate")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         endpoint = f"127.0.0.1:{sock.getsockname()[1]}"
-    print(f"librdkafka={libversion()[0]} record_bytes={args.record_bytes} "
-          "partitions=1 producers=1 linger_ms=10 batch_bytes=65536 acks=all "
-          "idempotent=true max_in_flight=5 compression=none", flush=True)
+    print(json.dumps({"librdkafka": libversion()[0], "record_bytes": args.record_bytes,
+                      "acks": "all", "idempotent": True, "max_in_flight": 5,
+                      "compression": "none", "default_profile": "librdkafka defaults",
+                      "tuned_profile": {"batch.size": 1048576, "linger.ms": 20}}), flush=True)
     with tempfile.TemporaryDirectory(prefix="kbr-produce-batched-") as directory:
         broker = start_broker(args.broker.resolve(), Path(directory), endpoint, "batched")
         try:
+            cases = []
+            if args.suite:
+                for profile in ("default", "tuned"):
+                    cases.extend((args.records, None, 1, profile, "burst")
+                                 for _ in range(args.repeats))
+                    cases.extend((rate * args.steady_seconds, rate, 1, profile, "steady")
+                                 for rate in (500, 1000, 2000, 5000))
+                    cases.append((args.sustained_rate * args.sustained_seconds,
+                                  args.sustained_rate, 1, profile, "sustained"))
+                    cases.append((2000 * args.steady_seconds, 2000, 6, profile, "six_partition"))
+            else:
+                count = args.rate * args.duration if args.rate is not None else args.records
+                cases = [(count, args.rate, args.partitions, args.profile,
+                          "steady" if args.rate else "burst") for _ in range(args.repeats)]
             results = []
-            for rep in range(1, args.repeats + 1):
-                result = measure(endpoint, args.records, args.record_bytes)
-                print(json.dumps({"repetition": rep, **result}), flush=True)
+            for number, (count, rate, partitions, profile, case) in enumerate(cases, 1):
+                result = measure(endpoint, count, args.record_bytes, partitions=partitions,
+                                 rate=rate, profile=profile)
+                result["case"] = case
+                print(json.dumps({"run": number, **result}), flush=True)
                 results.append(result)
-            fields = ("records_per_s", "payload_MB_per_s", "records_per_request", "records_per_batch",
-                      "delivery_latency_p50_ms", "delivery_latency_p99_ms")
-            print(json.dumps({"median": {k: statistics.median(r[k] for r in results) for k in fields}}))
+            groups = sorted({(r["case"], r["profile"], r.get("target_records_per_s"))
+                             for r in results}, key=lambda x: (x[1], x[0], x[2] or 0))
+            for case in groups:
+                sample = [r for r in results if (r["case"], r["profile"],
+                                                r.get("target_records_per_s")) == case]
+                fields = ("records_per_s", "payload_MB_per_s", "records_per_request",
+                          "records_per_batch")
+                if sample[0]["mode"] == "steady":
+                    fields += ("delivery_latency_p50_ms", "delivery_latency_p99_ms",
+                               "delivery_latency_p99_9_ms")
+                print(json.dumps({"case": case[0], "profile": case[1],
+                                  "target_records_per_s": case[2], "runs": len(sample),
+                                  "median": {key: statistics.median(r[key] for r in sample)
+                                             for key in fields}}), flush=True)
         finally:
             broker.terminate()
             broker.wait(10)
