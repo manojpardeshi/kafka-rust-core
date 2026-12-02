@@ -8,6 +8,16 @@ The full in-region suite and both live managed-identity checks await a funded Az
 
 On December 2 the earlier burst-only code ran against PostgreSQL 17.12 and Azurite on arm64 macOS with broker commit `886653d117501a6b0f095c9e5d967a17a2d6569f`. Three runs each confirmed offsets 0–16,383 in the delivery reports and catalog. Median throughput was 7,261 records/s. The previous 1,119 ms p50 and 2,202 ms p99 describe burst queueing and are not qualified steady-rate latency. [Raw emulator output](2026-12-02-azurite-probe.txt)
 
+### 10 GiB fork on Azurite
+
+One run with the pinned broker forked a 10 GiB topic in **34.9 ms**. The Azurite access log contained six inventory list requests across the fork window and zero payload requests. The child had zero batch manifests. A fresh child broker returned the first record in 56.1 ms and read all 40,960 records at **225.85 MB/s**, checking each key, value and offset from 0 through 40,959. The reader started with an empty broker cache. The emulator and operating-system caches retained their normal state. [Raw fork measurements](2026-12-02-azurite-fork.jsonl)
+
+To repeat this measurement with a disposable local PostgreSQL and Azurite fixture, use the fork probe with the pinned binaries. Install the producer dependencies and `azure-storage-blob==12.31.1`. Set the fixture environment, including `KAFKA_AZURE_USE_EMULATOR=true`, the loopback Blob endpoint and the dedicated container. [Fixture settings](../../tests/interop/README.md#diskless-crash-recovery)
+
+```bash
+python tests/interop/azure-region/fork-benchmark.py --broker "$BROKER" --kbr "$KBR" --azurite
+```
+
 ## Disposable resource request
 
 Use a fresh, exclusively owned resource group in **Central US**. The provision script requests a Linux Standard_D2as_v5 VM (2 vCPU, 8 GiB, 32 GiB Standard SSD OS disk), PostgreSQL 17 Flexible Server on Standard_B2ms (2 vCores, burstable, 32 GiB, HA off) and a Standard GPv2 Hot LRS account. Record SKU or placement changes before comparing results. SSH is restricted to the operator IP; PostgreSQL ingress is restricted to the VM public IP. Kafka and client connections stay on loopback. The 10 GB fork seed and steady runs can exceed the earlier two-hour and $2 estimate; record actual elapsed time and Azure charges after teardown.

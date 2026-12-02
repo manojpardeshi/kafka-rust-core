@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 import uuid
 
 import psycopg
@@ -55,17 +56,19 @@ def verify_fork_catalog(branch, topic, count):
     return {"fork_offset_exclusive": count, "child_manifest_rows": 0}
 
 
-def blob_inventory():
-    # List the actual container, not the catalog manifest. The same identity is
-    # used by the broker and this witness, and the container is dedicated to it.
-    from azure.identity import ManagedIdentityCredential
+def blob_inventory(azurite):
     from azure.storage.blob import BlobServiceClient
 
-    client_id = os.environ.get("KAFKA_AZURE_CLIENT_ID")
-    credential = ManagedIdentityCredential(client_id=client_id) if client_id else ManagedIdentityCredential()
-    service = BlobServiceClient(account_url=os.environ["KAFKA_AZURE_ENDPOINT"], credential=credential)
-    container = service.get_container_client(os.environ["KAFKA_AZURE_CONTAINER"])
-    return {blob.name: (blob.size, blob.etag) for blob in container.list_blobs()}
+    if azurite:
+        # Azurite's public, fixed development credential.
+        credential = {"account_name": "devstoreaccount1", "account_key":
+                      "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="}
+    else:
+        from azure.identity import ManagedIdentityCredential
+        credential = ManagedIdentityCredential(client_id=os.environ.get("KAFKA_AZURE_CLIENT_ID"))
+    with BlobServiceClient(os.environ["KAFKA_AZURE_ENDPOINT"], credential=credential) as service:
+        container = service.get_container_client(os.environ["KAFKA_AZURE_CONTAINER"])
+        return {blob.name: (blob.size, blob.etag) for blob in container.list_blobs()}
 
 
 def seed(endpoint, topic, count, value):
@@ -122,8 +125,8 @@ def read_branch(endpoint, topic, count, value, deadline_seconds):
                 message = consumer.poll(1)
             if message is None:
                 raise TimeoutError(f"branch read timed out at offset {expected}")
-            if (message.error() or message.offset() != expected
-                    or message.key() != expected.to_bytes(8, "big") or message.value() != value):
+            if (message.error() or message.offset() != expected or message.key() != expected.to_bytes(8, "big")
+                    or message.value() != value):
                 raise RuntimeError(f"branch read mismatch at offset {expected}: {message.error()}")
             if first_record_seconds is None:
                 first_record_seconds = time.monotonic() - started
@@ -141,6 +144,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--broker", type=Path, required=True, help="pinned kafka-broker binary")
     parser.add_argument("--kbr", type=Path, required=True, help="matching pinned kbr binary")
+    parser.add_argument("--azurite", action="store_true", help="use a loopback Azurite fixture")
     parser.add_argument("--seed-bytes", type=int, default=10 * 1024**3)
     parser.add_argument("--record-bytes", type=int, default=262_144)
     parser.add_argument("--read-timeout-seconds", type=int, default=3600)
@@ -149,17 +153,19 @@ def main():
         parser.error("fork qualification requires at least 10 GB of payload")
     if not 0 < args.record_bytes <= 500_000 or args.read_timeout_seconds <= 0:
         parser.error("record-bytes must be 1–500000 and read timeout positive")
-    for key in ("KAFKA_POSTGRES_URL", "KAFKA_AZURE_ENDPOINT", "KAFKA_AZURE_ACCOUNT",
-                "KAFKA_AZURE_CONTAINER"):
+    for key in ("KAFKA_POSTGRES_URL", "KAFKA_AZURE_ENDPOINT", "KAFKA_AZURE_CONTAINER"):
         if not os.environ.get(key):
-            parser.error(f"set {key} for the dedicated live Azure container")
-    if os.environ.get("KAFKA_AZURE_USE_EMULATOR") or os.environ.get("KAFKA_AZURE_ACCESS_KEY"):
-        parser.error("fork qualification requires keyless live Azure Blob storage")
+            parser.error(f"set {key} for the dedicated benchmark fixture")
+    if args.azurite:
+        endpoint = urlsplit(os.environ["KAFKA_AZURE_ENDPOINT"])
+        if (endpoint.scheme != "http" or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or endpoint.path.rstrip("/") != "/devstoreaccount1"
+                or os.environ.get("KAFKA_AZURE_USE_EMULATOR") != "true"):
+            parser.error("--azurite requires a loopback devstoreaccount1 emulator endpoint")
+    elif (os.environ.get("KAFKA_AZURE_ACCESS_KEY") or os.environ.get("KAFKA_AZURE_USE_EMULATOR")
+          or os.environ.get("KAFKA_AZURE_AUTH") != "managed-identity" or not os.environ.get("KAFKA_AZURE_ACCOUNT")):
+        parser.error("Azure qualification requires keyless managed-identity Blob storage")
 
-    run_benchmark(args)
-
-
-def run_benchmark(args):
     count = (args.seed_bytes + args.record_bytes - 1) // args.record_bytes
     value = b"x" * args.record_bytes
     topic = "fork-bench-" + uuid.uuid4().hex
@@ -168,18 +174,16 @@ def run_benchmark(args):
     with tempfile.TemporaryDirectory(prefix="kbr-fork-benchmark-") as directory:
         work = Path(directory)
         root = start_broker(args.broker.resolve(), work, endpoint, "fork-root")
-        try:
-            seed_seconds = seed(endpoint, topic, count, value)
-        finally:
-            root.terminate()
-            root.wait(10)
-        # The writer is stopped before inventory and the reader starts cold after the fork.
         child = None
         try:
+            seed_seconds = seed(endpoint, topic, count, value)
+            # Stop the writer before inventory and start a cold reader after the fork.
+            root.terminate()
+            root.wait(10)
             catalog = catalog_bytes(topic)
             if catalog["stored_batch_bytes"] < count * args.record_bytes or catalog["records"] != count:
                 raise RuntimeError(f"incomplete seed in the catalog: {catalog}")
-            before = blob_inventory()
+            before = blob_inventory(args.azurite)
             command = [str(args.kbr.resolve()), "branch", "create", branch,
                        "--from", "prod", "--topic", topic]
             # This CLI should need catalog access alone. The broker's Blob client
@@ -190,7 +194,7 @@ def run_benchmark(args):
             fork_seconds = time.monotonic() - started
             if result.returncode:
                 raise RuntimeError(f"branch create failed: {result.stderr}")
-            after = blob_inventory()
+            after = blob_inventory(args.azurite)
             copied = sum(entry[0] for name, entry in after.items() if before.get(name) != entry)
             added = len(set(after) - set(before))
             removed = len(set(before) - set(after))
@@ -200,14 +204,16 @@ def run_benchmark(args):
             child = start_broker(args.broker.resolve(), work, endpoint, "fork-child",
                                  branch=branch)
             read = read_branch(endpoint, topic, count, value, args.read_timeout_seconds)
-            print(json.dumps({"topic": topic, "branch": branch,
+            print(json.dumps({"backend": "azurite" if args.azurite else "azure",
+                              "topic": topic, "branch": branch,
                               "seed_payload_bytes": count * args.record_bytes,
                               "seed_seconds": seed_seconds, "catalog": catalog,
                               "blob_before_objects": len(before),
                               "blob_before_bytes": sum(size for size, _ in before.values()),
                               "blob_after_objects": len(after),
                               "blob_after_bytes": sum(size for size, _ in after.values()),
-                              "blob_bytes_copied": copied, "copy_evidence": "unchanged names, sizes and ETags; empty child manifest",
+                              "blob_bytes_copied": copied,
+                              "copy_evidence": "unchanged names, sizes and ETags; empty child manifest",
                               "blob_added_objects": added,
                               "blob_removed_objects": removed,
                               "fork_seconds": fork_seconds, "fork_cli": result.stdout.strip(),
@@ -223,6 +229,9 @@ def run_benchmark(args):
             if child is not None:
                 child.terminate()
                 child.wait(10)
+            if root.poll() is None:
+                root.terminate()
+                root.wait(10)
 
 
 if __name__ == "__main__":
