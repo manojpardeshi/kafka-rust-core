@@ -65,7 +65,7 @@ The same `v0.3.0-preview` binary, librdkafka 2.16.0 clients, and PostgreSQL 17.1
 
 #### Reproduce the comparison
 
-Use the scripts from this checkout and set `BROKER` to the absolute path of the extracted preview `kafka-broker`. Install PostgreSQL client tools and `confluent-kafka==2.16.2` in your Python environment. For each backend, use a fresh disposable database and container. The interop fixture provides both for Azurite. For Azure, set `KAFKA_AZURE_USE_EMULATOR=false`, supply the account name and key through `KAFKA_AZURE_ACCOUNT` and `KAFKA_AZURE_ACCESS_KEY`, and set `KAFKA_AZURE_ENDPOINT` to the account's HTTPS Blob endpoint. Set `KAFKA_AZURE_CONTAINER` and `KAFKA_POSTGRES_URL` for each run. [Local fixture settings](../tests/interop/README.md#diskless-crash-recovery)
+Use the scripts from this checkout and set `BROKER` to the absolute path of the extracted preview `kafka-broker`. Install PostgreSQL client tools and run `python -m pip install confluent-kafka==2.16.2 "psycopg[binary]>=3.2,<4"` in your Python environment. For each backend, use a fresh disposable database and container. The interop fixture provides both for Azurite. For Azure, set `KAFKA_AZURE_USE_EMULATOR=false`, supply the account name and key through `KAFKA_AZURE_ACCOUNT` and `KAFKA_AZURE_ACCESS_KEY`, and set `KAFKA_AZURE_ENDPOINT` to the account's HTTPS Blob endpoint. Set `KAFKA_AZURE_CONTAINER` and `KAFKA_POSTGRES_URL` for each run. [Local fixture settings](../tests/interop/README.md#diskless-crash-recovery)
 
 ```sh
 python tests/interop/produce-batched.py --broker "$BROKER" --records 16384 --record-bytes 1024 --repeats 3

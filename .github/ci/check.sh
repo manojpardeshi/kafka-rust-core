@@ -136,7 +136,7 @@ tests/interop/branch-groups.sh both
 stage 'librdkafka codecs, packed writes, group isolation, retention and fetch wakeups'
 python3 -m venv "$work/python"
 export KAFKA_TEST_PYTHON="$work/python/bin/python"
-"$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2
+"$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2 'psycopg[binary]==3.2.12'
 cargo build --release --locked --bins
 stage 'Java and librdkafka TLS/SCRAM authentication and certificate validation'
 "$KAFKA_TEST_PYTHON" tests/interop/security.py --broker target/release/kafka-broker
@@ -145,6 +145,7 @@ for codec in none gzip snappy lz4 zstd; do
 done
 "$KAFKA_TEST_PYTHON" tests/interop/packed-objects.py --broker target/release/kafka-broker
 "$KAFKA_TEST_PYTHON" tests/interop/produce-batched.py --broker target/release/kafka-broker --records 1024 --repeats 1
+"$KAFKA_TEST_PYTHON" tests/interop/produce-batched.py --broker target/release/kafka-broker --rate 100 --duration 2 --partitions 6 --profile tuned --repeats 1
 # The consumer-group and retention fixtures are introduced together on the review branch.
 if [[ -e tests/interop/librdkafka-groups.py || -e tests/interop/retention-policy.py ||
       $actual_sha == eb59f482993e8f5d1b0ee1a7203a43ac4e5bbf96 ]]; then
