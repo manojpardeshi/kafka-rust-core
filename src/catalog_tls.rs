@@ -231,6 +231,7 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert!(parse("host=db sslmode=disable sslrootcert=/tmp/ca.pem").is_err());
+        assert!(parse("postgresql://db/test?sslmode=require&sslmode=disable").is_err());
     }
 
     #[test]
