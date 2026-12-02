@@ -11,15 +11,8 @@ chmod 600 "$envfile"
 cleanup() {
   status=$?
   trap - EXIT INT TERM
-  exists=unknown
-  for attempt in 1 2 3; do
-    if exists=$(az group exists --subscription "$SUBSCRIPTION" --name "$RG" -o tsv); then
-      break
-    fi
-    exists=unknown
-    sleep 5
-  done
-  if [[ $exists != false ]]; then
+  # Preflight failures occur before provision.sh records a group creation.
+  if [[ -f $EVIDENCE_DIR/resource-group.json ]]; then
     if ! "$script_dir/teardown.sh" > "$EVIDENCE_DIR/teardown.log" 2>&1; then
       cat "$EVIDENCE_DIR/teardown.log" >&2
       status=1

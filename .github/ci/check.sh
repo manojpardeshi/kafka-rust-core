@@ -40,6 +40,9 @@ stage() {
   printf '\n--- %s ---\n' "$1"
 }
 
+stage 'Disposable benchmark group cleanup'
+bash tests/interop/azure-region/cleanup-test.sh
+
 stage 'Rust toolchain, format, lint and workspace tests'
 rustup toolchain install --no-self-update --profile minimal --component clippy --component rustfmt
 rustup show active-toolchain
@@ -69,10 +72,20 @@ printf '%s\n' 'kafka-test' > "$work/postgres-password"
 "$postgres_bin/initdb" -D "$work/postgres" -U kafka --pwfile="$work/postgres-password" \
   --auth-local=trust --auth-host=scram-sha-256 --no-locale --encoding=UTF8
 rm -- "$work/postgres-password"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
+  -addext 'subjectAltName=DNS:localhost' -addext 'basicConstraints=CA:FALSE' \
+  -keyout "$work/postgres/server.key" -out "$work/postgres/server.crt" >/dev/null 2>&1
+chmod 600 "$work/postgres/server.key"
 "$postgres_bin/pg_ctl" -D "$work/postgres" -l "$work/postgres.log" -w -t 30 \
-  -o "-h 127.0.0.1 -p 15432 -k '' -c track_commit_timestamp=on" start
+  -o "-h 127.0.0.1 -p 15432 -k '' -c ssl=on -c track_commit_timestamp=on" start
 PGPASSWORD=kafka-test "$postgres_bin/createdb" -h 127.0.0.1 -p 15432 -U kafka kafka_slice
 PGPASSWORD=kafka-test "$postgres_bin/createdb" -h 127.0.0.1 -p 15432 -U kafka catalog_test
+
+stage 'Native catalog TLS with a trusted root and hostname verification'
+for mode in require verify-full; do
+  KBR_TLS_TEST_URL="host=localhost hostaddr=127.0.0.1 port=15432 dbname=catalog_test user=kafka password=kafka-test sslmode=$mode sslrootcert='$work/postgres/server.crt'" \
+    cargo test --locked --lib catalog_tls::tests::verifies_server_tls_and_rejects_wrong_hostname -- --ignored --exact
+done
 
 stage 'Upgrade the populated preview catalog to mirror support'
 cargo test --locked --lib upgrades_preview_catalog_with_existing_manifest -- --ignored
