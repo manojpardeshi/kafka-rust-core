@@ -13,6 +13,12 @@ git -C "$repo" fetch -q origin main
 git -C "$repo" merge-base --is-ancestor "$BROKER_COMMIT" origin/main || {
   echo 'BROKER_COMMIT must be reachable from current main' >&2; exit 2;
 }
+git -C "$repo" merge-base --is-ancestor c83df3937b0864e6523fc1728ff951300060f293 "$BROKER_COMMIT" || {
+  echo 'BROKER_COMMIT must follow the PR #17 merge commit' >&2; exit 2;
+}
+git -C "$repo" cat-file -e "$BROKER_COMMIT:src/catalog_tls.rs" || {
+  echo 'BROKER_COMMIT must contain native PostgreSQL TLS' >&2; exit 2;
+}
 git -C "$repo" cat-file -e "$BENCH_COMMIT^{commit}" || exit 2
 location=${LOCATION:-centralus}
 admin=${VM_ADMIN:-kbrbench}
