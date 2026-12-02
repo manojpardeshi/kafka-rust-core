@@ -26,6 +26,8 @@ Source builds support TLS and SCRAM-SHA-256 on every Kafka listener. The Java an
 
 **Acceptance.** Run the broker and benchmark client on an Azure VM, using a Blob container and Azure Database for PostgreSQL in the same region. Publish acknowledged records/s and client-side p50 and p99 latency from enqueue to acknowledgment. Report the sample count and per-run results for at least three repetitions. Record the region, VM and database sizes, storage tier, commit, producer settings, record size, partition count and repetitions. Check the returned offsets and publish the raw output with a script that reproduces the workload and instructions to remove the resources. Keep the earlier measurements labeled with their HTTPS round trip from the external host to Central US. [Existing workloads and measurements](docs/faq.md#azure-blob-and-azurite-benchmark)
 
+The in-region runner and its two live managed-identity checks are ready for a funded run. The reproduction guide includes the resource request and emulator validation. [Run the same-region benchmark](docs/benchmarks/azure-region.md)
+
 ### 5. Verify release downloads · day 7
 
 The preview already ships static musl binaries for Linux x86-64 and ARM64. GitHub Actions publishes the archives and `SHA256SUMS` to the release. Both binaries passed smoke tests on Ubuntu 22.04, Debian 12, Rocky Linux 9 and Amazon Linux 2023. **Direct RHEL 9 verification remains open.** [Release downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)

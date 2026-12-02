@@ -2,18 +2,44 @@
 """Measure one async producer from first enqueue through the last acknowledgement."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import socket
 import statistics
-import subprocess
 import tempfile
 import time
 import uuid
 
+import psycopg
 from confluent_kafka import Producer, libversion
 from confluent_kafka.admin import AdminClient, NewTopic
 from librdkafka import start_broker
+
+
+def catalog_summary(topic):
+    # libpq parses both URI and keyword DSNs without exposing them in argv.
+    query = """
+        WITH ranges AS (
+            SELECT b.base_offset, b.record_count, b.object_key, p.partition_index,
+                   b.base_offset + b.record_count AS end_offset,
+                   lag(b.base_offset + b.record_count, 1, 0::bigint)
+                       OVER (ORDER BY b.base_offset) AS previous_end
+            FROM kafka_diskless.batches b
+            JOIN kafka_diskless.root_partitions p ON p.id = b.partition_id
+            JOIN kafka_diskless.topics t ON t.id = p.topic_id
+            WHERE t.name = %s
+        )
+        SELECT count(*), coalesce(sum(record_count), 0), count(DISTINCT object_key),
+               coalesce(min(base_offset), -1), coalesce(max(end_offset), 0) - 1,
+               count(*) FILTER (WHERE base_offset != previous_end OR partition_index != 0)
+        FROM ranges
+    """
+    try:
+        with psycopg.connect(os.environ["KAFKA_POSTGRES_URL"]) as conn:
+            return conn.execute(query, (topic,)).fetchone()
+    except psycopg.Error as exc:
+        raise RuntimeError(f"catalog verification failed (SQLSTATE {exc.sqlstate})") from None
 
 
 def measure(endpoint, count, size):
@@ -21,6 +47,7 @@ def measure(endpoint, count, size):
     admin = AdminClient({"bootstrap.servers": endpoint})
     admin.create_topics([NewTopic(topic, 1, 1)])[topic].result(15)
     offsets = []
+    latencies = []
     errors = []
     snapshots = []
 
@@ -29,6 +56,10 @@ def measure(endpoint, count, size):
             errors.append(str(error))
         else:
             offsets.append(message.offset())
+            # librdkafka measures produce() through broker acknowledgement.
+            latency = message.latency()
+            if latency is not None and math.isfinite(latency) and latency >= 0:
+                latencies.append(latency)
 
     def statistics_callback(raw):
         stats = json.loads(raw)
@@ -59,6 +90,12 @@ def measure(endpoint, count, size):
         raise RuntimeError(f"delivery verification failed: pending={remaining}, "
                            f"acknowledged={len(offsets)}, first_error={errors[:1]}, "
                            f"first_offsets={offsets[:5]}")
+    if len(latencies) != count:
+        raise RuntimeError(f"delivery latency verification failed: samples={len(latencies)}, {count=}")
+    latencies.sort()
+    # Use nearest-rank percentiles, including for one-record smoke runs.
+    p50_ms = latencies[(count * 50 + 99) // 100 - 1] * 1000
+    p99_ms = latencies[(count * 99 + 99) // 100 - 1] * 1000
 
     # Flush counts acknowledged messages. A subsequent client statistics snapshot
     # supplies the wire request count, including any Produce retries.
@@ -72,22 +109,18 @@ def measure(endpoint, count, size):
     if requests <= 0 or transmitted < count:
         raise RuntimeError(f"incomplete producer statistics: {requests=} {transmitted=}")
 
-    rows = subprocess.check_output(
-        ["psql", "-XAtq", "-d", os.environ["KAFKA_POSTGRES_URL"], "-v", "ON_ERROR_STOP=1",
-         "-v", f"topic={topic}"],
-        input="""SELECT count(*), sum(record_count), count(DISTINCT object_key)
-                 FROM kafka_diskless.batches b
-                 JOIN kafka_diskless.root_partitions p ON p.id=b.partition_id
-                 JOIN kafka_diskless.topics t ON t.id=p.topic_id WHERE t.name=:'topic'""",
-        text=True,
-    )
-    batches, stored, objects = map(int, rows.strip().split("|"))
-    if stored != count or batches <= 0:
-        raise RuntimeError(f"catalog verification failed: {stored=} {batches=} {count=}")
+    batches, stored, objects, first_offset, last_offset, invalid = catalog_summary(topic)
+    if stored != count or batches <= 0 or first_offset != offsets[0] or last_offset != offsets[-1] or invalid:
+        raise RuntimeError(f"catalog verification failed: {stored=}, {batches=}, {count=}, "
+                           f"{first_offset=}, {last_offset=}, invalid_batches={invalid}")
     return {"records": count, "seconds": elapsed, "records_per_s": count / elapsed,
             "payload_MB_per_s": count * size / 1_000_000 / elapsed,
             "produce_requests": requests, "record_batches": batches, "packed_objects": objects,
-            "records_per_request": count / requests, "records_per_batch": count / batches}
+            "records_per_request": count / requests, "records_per_batch": count / batches,
+            "delivery_latency_samples": len(latencies), "delivery_latency_p50_ms": p50_ms,
+            "delivery_latency_p99_ms": p99_ms, "delivered_first_offset": offsets[0],
+            "delivered_last_offset": offsets[-1], "catalog_first_offset": first_offset,
+            "catalog_last_offset": last_offset}
 
 
 def main():
@@ -113,7 +146,8 @@ def main():
                 result = measure(endpoint, args.records, args.record_bytes)
                 print(json.dumps({"repetition": rep, **result}), flush=True)
                 results.append(result)
-            fields = ("records_per_s", "payload_MB_per_s", "records_per_request", "records_per_batch")
+            fields = ("records_per_s", "payload_MB_per_s", "records_per_request", "records_per_batch",
+                      "delivery_latency_p50_ms", "delivery_latency_p99_ms")
             print(json.dumps({"median": {k: statistics.median(r[k] for r in results) for k in fields}}))
         finally:
             broker.terminate()
