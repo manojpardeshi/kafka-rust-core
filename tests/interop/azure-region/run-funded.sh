@@ -15,12 +15,17 @@ cleanup() {
     exists=unknown
   }
   if [[ $exists == true ]]; then
-    tests/interop/azure-region/teardown.sh > "$EVIDENCE_DIR/teardown.log" 2>&1 || status=1
+    if ! tests/interop/azure-region/teardown.sh > "$EVIDENCE_DIR/teardown.log" 2>&1; then
+      cat "$EVIDENCE_DIR/teardown.log" >&2
+      status=1
+    fi
   fi
   rm -f "$envfile"
   exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 PROVISION_ENV_FILE=$envfile tests/interop/azure-region/provision.sh \
   > "$EVIDENCE_DIR/provision.log" 2>&1
 set -a
