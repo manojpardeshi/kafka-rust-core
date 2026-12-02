@@ -26,7 +26,7 @@ On the operator machine, sign Azure CLI into the funded subscription. With Bash,
 
 ```bash
 export SUBSCRIPTION=... RG=kbr-region-... SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"
-export SSH_SOURCE_IP=... BENCH_COMMIT=...
+export SSH_SOURCE_IP=... BENCH_COMMIT=$(git rev-parse HEAD)
 export EVIDENCE_DIR=evidence-centralus-$(date -u +%Y%m%dT%H%M%SZ)
 tests/interop/azure-region/run-funded.sh
 ```
