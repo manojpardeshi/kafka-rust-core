@@ -65,7 +65,7 @@ run_phase() {
         "$phase" "$(date -u +%FT%TZ)" "${client:-system-assigned}"
     local container=$SYSTEM_CONTAINER
     if [[ $phase == user ]]; then container=$USER_CONTAINER; fi
-    printf -v command 'bash kbr-benchmark/tests/interop/azure-region/guest.sh %q %q %q %q %q %q %q' \
+    printf -v command 'bash "$HOME/kbr-benchmark/tests/interop/azure-region/guest.sh" %q %q %q %q %q %q %q' \
         "$phase" "$client" "$vm_id" "$region" "$pg_host" "$ACCOUNT" "$container"
     ssh "${ssh_opts[@]}" "$SSH_HOST" "$command"
 }

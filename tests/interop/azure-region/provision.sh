@@ -37,7 +37,7 @@ pg_server=${PG_SERVER:-kbr-pg-$suffix}
 account=${ACCOUNT:-kbr$suffix}
 system_container=${SYSTEM_CONTAINER:-system-$suffix}
 user_container=${USER_CONTAINER:-user-$suffix}
-password=${PG_ADMIN_PASSWORD:-$(openssl rand -base64 36)}
+password=${PG_ADMIN_PASSWORD:-Kbr1$(openssl rand -hex 24)}
 azcli() { az "$@" --subscription "$SUBSCRIPTION" --only-show-errors -o json; }
 
 if [[ $(az group exists -n "$RG" --subscription "$SUBSCRIPTION" -o tsv) == true ]]; then
@@ -58,7 +58,8 @@ azcli network nsg rule create --nsg-name "$nsg" -g "$RG" -n operator-ssh \
   --priority 100 --direction Inbound --access Allow --protocol Tcp \
   --source-address-prefixes "$SSH_SOURCE_IP/32" --source-port-ranges '*' \
   --destination-address-prefixes '*' --destination-port-ranges 22 >/dev/null
-azcli vm create -g "$RG" -n "$vm" -l "$location" --image Ubuntu2404 \
+azcli vm create -g "$RG" -n "$vm" -l "$location" \
+  --image Canonical:ubuntu-24_04-lts:server:latest \
   --size Standard_D2as_v5 --os-disk-size-gb 32 --storage-sku StandardSSD_LRS \
   --admin-username "$admin" --authentication-type ssh --ssh-key-values "$SSH_PUBLIC_KEY" \
   --assign-identity '[system]' "$identity_id" --nsg "$nsg" --nsg-rule NONE >/dev/null
@@ -100,7 +101,7 @@ for i in {1..40}; do
   sleep 15
 done
 ssh "${ssh_opts[@]}" "$ssh_host" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git curl jq ca-certificates postgresql-client python3-venv python3-pip openjdk-21-jdk maven build-essential pkg-config libssl-dev && curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.0'
-printf -v setup 'set -euo pipefail; git clone https://github.com/manojpardeshi/kbr.git "$HOME/kbr-broker-src"; git -C "$HOME/kbr-broker-src" checkout %q; git clone https://github.com/manojpardeshi/kbr.git "$HOME/kbr-benchmark"; git -C "$HOME/kbr-benchmark" checkout %q; cd "$HOME/kbr-broker-src"; "$HOME/.cargo/bin/cargo" build --release --locked --bins; mkdir -p "$HOME/kbr-bin"; cp target/release/kafka-broker target/release/kbr "$HOME/kbr-bin/"; (cd "$HOME/kbr-bin" && sha256sum kafka-broker kbr > SHA256SUMS); python3 -m venv "$HOME/kbr-venv"; "$HOME/kbr-venv/bin/pip" install --disable-pip-version-check "confluent-kafka==2.16.2" "psycopg[binary]>=3.2,<4" "azure-identity>=1.19,<2" "azure-storage-blob>=12.24,<13"' "$BROKER_COMMIT" "$BENCH_COMMIT"
+printf -v setup 'set -euo pipefail; git clone https://github.com/manojpardeshi/kbr.git "$HOME/kbr-broker-src"; git -C "$HOME/kbr-broker-src" checkout %q; git clone https://github.com/manojpardeshi/kbr.git "$HOME/kbr-benchmark"; git -C "$HOME/kbr-benchmark" checkout %q; cd "$HOME/kbr-broker-src"; "$HOME/.cargo/bin/cargo" build --release --locked --bins; mkdir -p "$HOME/kbr-bin"; cp target/release/kafka-broker target/release/kbr "$HOME/kbr-bin/"; (cd "$HOME/kbr-bin" && sha256sum kafka-broker kbr > SHA256SUMS); python3 -m venv "$HOME/kbr-venv"; "$HOME/kbr-venv/bin/pip" install --disable-pip-version-check "confluent-kafka==2.16.2" "psycopg[binary]==3.2.12" "azure-identity==1.27.1" "azure-storage-blob==12.31.1"' "$BROKER_COMMIT" "$BENCH_COMMIT"
 ssh "${ssh_opts[@]}" "$ssh_host" "bash -lc $(printf %q "$setup")"
 ssh "${ssh_opts[@]}" "$ssh_host" \
   "\"\$HOME/kbr-venv/bin/python\" \"\$HOME/kbr-benchmark/tests/interop/azure-region/identity-check.py\" $(printf '%q ' "$account" "$system_container" "$user_container" "$user_client")"

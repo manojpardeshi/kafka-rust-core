@@ -48,7 +48,7 @@ def blob_inventory():
     credential = ManagedIdentityCredential(client_id=client_id) if client_id else ManagedIdentityCredential()
     service = BlobServiceClient(account_url=os.environ["KAFKA_AZURE_ENDPOINT"], credential=credential)
     container = service.get_container_client(os.environ["KAFKA_AZURE_CONTAINER"])
-    return {blob.name: blob.size for blob in container.list_blobs()}
+    return {blob.name: (blob.size, blob.etag) for blob in container.list_blobs()}
 
 
 def seed(endpoint, topic, count, value):
@@ -159,7 +159,8 @@ def main():
             if result.returncode:
                 raise RuntimeError(f"branch create failed: {result.stderr}")
             after = blob_inventory()
-            copied = sum(size for name, size in after.items() if before.get(name) != size)
+            copied = sum(size for name, (size, etag) in after.items()
+                         if before.get(name) != (size, etag))
             added = len(set(after) - set(before))
             removed = len(set(before) - set(after))
             child = start_broker(args.broker.resolve(), work, child_endpoint, "fork-child",
@@ -169,9 +170,9 @@ def main():
                               "seed_payload_bytes": count * args.record_bytes,
                               "seed_seconds": seed_seconds, "catalog": catalog,
                               "blob_before_objects": len(before),
-                              "blob_before_bytes": sum(before.values()),
+                              "blob_before_bytes": sum(size for size, _ in before.values()),
                               "blob_after_objects": len(after),
-                              "blob_after_bytes": sum(after.values()),
+                              "blob_after_bytes": sum(size for size, _ in after.values()),
                               "blob_bytes_copied": copied,
                               "blob_added_objects": added,
                               "blob_removed_objects": removed,
@@ -179,6 +180,13 @@ def main():
                               **read}), flush=True)
             if before != after:
                 raise RuntimeError(f"fork changed Blob inventory: {copied=} {added=} {removed=}")
+        except Exception:
+            for log in sorted(work.glob("broker-*.log")):
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 65_536))
+                    tail = stream.read().decode(errors="replace")
+                print(f"--- {log.name} (last 64 KiB) ---\n{tail}", file=sys.stderr)
+            raise
         finally:
             if child is not None:
                 child.terminate()

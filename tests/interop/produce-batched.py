@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import statistics
+import sys
 import tempfile
 import time
 import uuid
@@ -181,6 +182,8 @@ def main():
         parser.error("rate must be positive")
     if args.suite and args.rate is not None:
         parser.error("choose either --suite or --rate")
+    if not args.suite and args.partitions > (args.rate * args.duration if args.rate else args.records):
+        parser.error("partitions cannot exceed records")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         endpoint = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -236,6 +239,13 @@ def main():
                                              for key in fields}}), flush=True)
             if failures:
                 raise RuntimeError(f"{len(failures)} benchmark case(s) failed: {failures}")
+        except Exception:
+            for log in sorted(Path(directory).glob("broker-*.log")):
+                with log.open("rb") as stream:
+                    stream.seek(max(0, log.stat().st_size - 65_536))
+                    tail = stream.read().decode(errors="replace")
+                print(f"--- {log.name} (last 64 KiB) ---\n{tail}", file=sys.stderr)
+            raise
         finally:
             broker.terminate()
             broker.wait(10)

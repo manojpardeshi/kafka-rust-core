@@ -145,6 +145,7 @@ for codec in none gzip snappy lz4 zstd; do
 done
 "$KAFKA_TEST_PYTHON" tests/interop/packed-objects.py --broker target/release/kafka-broker
 "$KAFKA_TEST_PYTHON" tests/interop/produce-batched.py --broker target/release/kafka-broker --records 1024 --repeats 1
+"$KAFKA_TEST_PYTHON" tests/interop/produce-batched.py --broker target/release/kafka-broker --rate 100 --duration 2 --partitions 6 --profile tuned --repeats 1
 # The consumer-group and retention fixtures are introduced together on the review branch.
 if [[ -e tests/interop/librdkafka-groups.py || -e tests/interop/retention-policy.py ||
       $actual_sha == eb59f482993e8f5d1b0ee1a7203a43ac4e5bbf96 ]]; then

@@ -32,6 +32,11 @@ test "$(psql -XAtqw -c 'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')
 test "$(psql -XAtqw -c "SELECT current_setting('track_commit_timestamp')")" = on
 psql -XAtqw -c "SELECT version(), current_setting('track_commit_timestamp')"
 python="$HOME/kbr-venv/bin/python"
+"$python" - <<'PY'
+from importlib.metadata import version
+for name in ("confluent-kafka", "psycopg", "psycopg-binary", "azure-identity", "azure-storage-blob"):
+    print(f"package={name} version={version(name)}")
+PY
 KAFKA_POSTGRES_URL=$("$python" - <<'PY'
 import os
 from psycopg.conninfo import make_conninfo
