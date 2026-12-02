@@ -24,7 +24,15 @@ export KAFKA_AZURE_AUTH=managed-identity KAFKA_AZURE_ACCOUNT="$account" KAFKA_AZ
 export KAFKA_AZURE_ENDPOINT="https://$account.blob.core.windows.net"
 if [[ $phase == user ]]; then export KAFKA_AZURE_CLIENT_ID="${client:?}"; fi
 
-export PGHOST="$pg_host" PGPORT=5432 PGDATABASE="$KBR_DB_NAME" PGUSER="$KBR_DB_USER" PGPASSWORD="$KBR_DB_PASSWORD"
+# Each catalog persists the identity of exactly one Blob container.
+export PGDATABASE="$KBR_DB_NAME"
+if [[ $phase == user ]]; then
+    : "${KBR_USER_DB_NAME:?}"
+    [[ $KBR_USER_DB_NAME != "$KBR_DB_NAME" ]]
+    export PGDATABASE="$KBR_USER_DB_NAME"
+fi
+printf 'phase=%s catalog=%s container=%s\n' "$phase" "$PGDATABASE" "$container"
+export PGHOST="$pg_host" PGPORT=5432 PGUSER="$KBR_DB_USER" PGPASSWORD="$KBR_DB_PASSWORD"
 export PGSSLMODE=verify-full PGSSLROOTCERT=/etc/ssl/certs/ca-certificates.crt
 pg_isready -q -t 5
 # Validate TLS on the same direct connection settings used by the broker.

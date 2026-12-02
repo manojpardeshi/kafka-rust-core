@@ -42,7 +42,7 @@ for pair in "$system_oid:$SYSTEM_CONTAINER" "$user_oid:$USER_CONTAINER"; do
     jq -e --arg p "$other" 'all(.[]; .principalId!=$p)' <<< "$roles" >/dev/null
 done
 parameter=$(azread postgres flexible-server parameter show -g "$RG" -s "$PG_SERVER" -n track_commit_timestamp)
-jq -e '.value=="on"' <<< "$parameter" >/dev/null
+jq -e '(.value|ascii_downcase)=="on"' <<< "$parameter" >/dev/null
 
 {
     printf 'utc=%s\n' "$(date -u +%FT%TZ)"
