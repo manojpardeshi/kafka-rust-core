@@ -14,7 +14,7 @@ The source-build Compose demo covers a two-partition Apache Kafka topic and its 
 
 ### 2. Authenticate Kafka clients and use managed identity for Blob · days 3–4
 
-Add a TLS listener with SASL/SCRAM authentication. Keep plaintext as the default for local demos and keep the Azurite fixture working.
+Source builds support TLS and SCRAM-SHA-256 on every Kafka listener. The Java and librdkafka tests cover authenticated writes and reads, bad passwords, untrusted certificates and hostname mismatches. Plaintext and Azurite remain the local demo defaults. VM managed identity has a mock token-service test. The live Azure produce/restart/fetch gate remains open. [Configuration and client settings](docs/run-broker.md#authenticate-kafka-clients-with-tls-and-scram)
 
 **Acceptance.** The stock Java client and librdkafka each produce and fetch over `SASL_SSL` with the same documented SCRAM mechanism and certificate hostname verification. Check that an incorrect password and an untrusted server certificate both fail. On Azure, run the broker with a managed identity granted Blob data access scoped to the benchmark container. Produce, restart the broker and fetch the records with the storage account key absent from the configuration. Document the client settings and identity setup.
 

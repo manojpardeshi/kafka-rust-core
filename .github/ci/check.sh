@@ -138,6 +138,8 @@ python3 -m venv "$work/python"
 export KAFKA_TEST_PYTHON="$work/python/bin/python"
 "$KAFKA_TEST_PYTHON" -m pip install confluent-kafka==2.16.2
 cargo build --release --locked --bins
+stage 'Java and librdkafka TLS/SCRAM authentication and certificate validation'
+"$KAFKA_TEST_PYTHON" tests/interop/security.py --broker target/release/kafka-broker
 for codec in none gzip snappy lz4 zstd; do
   "$KAFKA_TEST_PYTHON" tests/interop/librdkafka.py --broker target/release/kafka-broker --compression "$codec"
 done

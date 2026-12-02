@@ -24,10 +24,17 @@ path = "src/main.rs"
 name = "kbr"
 path = "src/bin/kbr.rs"
 
+[profile.release]
+panic = "unwind"
+
 [features]
 diskless-crash-tests = []
 
 [dependencies]
+base64 = "0.22"
+ring = "0.17"
+rsasl = { version = "2.3", default-features = false, features = ["config_builder", "provider", "scram-sha-2"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 r2d2 = "0.8"
 futures-util = "0.3"
 object_store = { version = "0.13", default-features = false, features = ["azure"] }
