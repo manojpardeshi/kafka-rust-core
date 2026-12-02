@@ -2,9 +2,15 @@
 # Create a disposable, single-region benchmark environment from an operator host.
 set -euo pipefail
 : "${SUBSCRIPTION:?}" "${RG:?}" "${SSH_PUBLIC_KEY:?}" "${SSH_SOURCE_IP:?}" \
-  "${BROKER_COMMIT:?full SHA on main}" "${BENCH_COMMIT:?full benchmark SHA}"
+  "${BENCH_COMMIT:?full benchmark SHA}"
+pinned_broker_commit=5d592a49ad908dbd6d4f97505dcd88518b0eb956
+if [[ -n ${BROKER_COMMIT:-} && $BROKER_COMMIT != "$pinned_broker_commit" ]]; then
+  echo "This benchmark is pinned to main commit $pinned_broker_commit" >&2
+  exit 2
+fi
+BROKER_COMMIT=$pinned_broker_commit
 [[ $SSH_SOURCE_IP =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'SSH_SOURCE_IP must be an IPv4 address' >&2; exit 2; }
-[[ $BROKER_COMMIT =~ ^[0-9a-f]{40}$ && $BENCH_COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 2
+[[ $BENCH_COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 2
 [[ -f $SSH_PUBLIC_KEY ]] || exit 2
 [[ $RG == kbr-* ]] || { echo 'RG must start with kbr- for teardown.sh' >&2; exit 2; }
 [[ $RG =~ ^kbr-[a-zA-Z0-9-]+$ ]] || exit 2

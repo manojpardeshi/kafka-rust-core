@@ -18,7 +18,7 @@ The full run writes at least 10 GiB before measuring a fork. Check the subscript
 
 1. `provision.sh` creates a system-assigned identity and a separate user-assigned identity on one VM. It creates two private containers with shared keys disabled and gives each identity **Storage Blob Data Contributor** only on its own container. The VM waits for role propagation and uses Blob data-plane requests to prove that each identity can reach its own container and receives HTTP 403 for the other. The driver also rejects cross-container or inherited grants.
 2. The script creates PostgreSQL 17 and a fresh database, sets static `track_commit_timestamp=on`, restarts the server and reads back the parameter. The guest verifies the effective setting with SQL and checks native PostgreSQL TLS on its session. The Rust catalog connects with `sslmode=verify-full` and the system CA bundle as `sslrootcert`; no relay is measured. [Azure PostgreSQL TLS](https://learn.microsoft.com/en-us/azure/postgresql/security/security-tls-how-to-connect)
-3. The script installs Git, Rust, C build tools, jq, curl, system CA certificates, PostgreSQL client tools, Python with venv, JDK 21 and Maven on the VM. It clones the benchmark and broker commits separately, builds the pinned broker and `kbr` CLI on the VM with `cargo build --release --locked --bins`, hashes the binaries, and installs Python clients. The broker commit must be reachable from `main` after PR #17 and the native TLS change merge. The benchmark commit is the exact PR #20 probe commit.
+3. The script installs Git, Rust, C build tools, jq, curl, system CA certificates, PostgreSQL client tools, Python with venv, JDK 21 and Maven on the VM. It clones the benchmark and broker commits separately, builds the pinned broker and `kbr` CLI on the VM with `cargo build --release --locked --bins`, hashes the binaries, and installs Python clients. The broker is pinned to main commit `5d592a49ad908dbd6d4f97505dcd88518b0eb956`, the merge commit of native TLS PR #21 after PR #17. The benchmark commit is the exact PR #20 probe commit.
 
 ## Run and retain evidence
 
@@ -26,7 +26,7 @@ On the operator machine, sign Azure CLI into the funded subscription. With Bash,
 
 ```bash
 export SUBSCRIPTION=... RG=kbr-region-... SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"
-export SSH_SOURCE_IP=... BROKER_COMMIT=... BENCH_COMMIT=...
+export SSH_SOURCE_IP=... BENCH_COMMIT=...
 export EVIDENCE_DIR=evidence-centralus-$(date -u +%Y%m%dT%H%M%SZ)
 tests/interop/azure-region/run-funded.sh
 ```
