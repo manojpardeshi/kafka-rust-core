@@ -33,7 +33,7 @@ tests/interop/azure-region/run-funded.sh
 
 `run-funded.sh` invokes `provision.sh`, then `run.sh`, and always invokes `teardown.sh` before exiting. The driver records SKUs, locations, the effective commit-timestamp setting and grants. It verifies the SSH destination's VM ID through instance metadata. Before each phase it reads back `allowSharedKeyAccess=false`. Each guest process clears account keys and emulator settings. The security runs use independent fresh topics and must acknowledge offset 0, survive SIGKILL, acknowledge offset 1, then fetch both records. System mode clears the identity client ID and uses only the system container. User mode selects the attached client ID and uses only the user container, so ignoring that ID fails the operation.
 
-The workload uses the system identity. The evidence folder contains resource metadata, one log per phase, statuses, provision log, teardown log and the pinned broker hash. Retain raw output and check it before publishing. The fork probe first creates a topic of at least 10 GiB, times `kbr branch create`, compares Blob inventory before and after, and measures first branch read time and read throughput.
+The workload uses the system identity. The evidence folder contains resource metadata, one log per phase, statuses, provision log, teardown log and the pinned broker hash. Retain raw output and check it before publishing. The fork probe first creates a topic of at least 10 GB, times `kbr branch create`, compares Blob inventory before and after, and measures first-record time and full-branch read throughput.
 
 ```bash
 ~/kbr-venv/bin/python tests/interop/produce-batched.py --broker ~/kbr-bin/kafka-broker --suite

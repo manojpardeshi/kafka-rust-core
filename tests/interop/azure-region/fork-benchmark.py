@@ -95,6 +95,7 @@ def read_branch(endpoint, topic, count, value, deadline_seconds):
     started = time.monotonic()
     deadline = started + deadline_seconds
     read_bytes = 0
+    first_record_seconds = None
     try:
         for expected in range(count):
             message = None
@@ -104,11 +105,14 @@ def read_branch(endpoint, topic, count, value, deadline_seconds):
                 raise TimeoutError(f"branch read timed out at offset {expected}")
             if message.error() or message.offset() != expected or message.value() != value:
                 raise RuntimeError(f"branch read mismatch at offset {expected}: {message.error()}")
+            if first_record_seconds is None:
+                first_record_seconds = time.monotonic() - started
             read_bytes += len(message.value())
     finally:
         consumer.close()
     seconds = time.monotonic() - started
     return {"read_records": count, "read_bytes": read_bytes,
+            "first_record_seconds": first_record_seconds,
             "read_seconds": seconds, "read_MB_per_s": read_bytes / 1_000_000 / seconds,
             "first_read_offset": 0, "last_read_offset": count - 1}
 
