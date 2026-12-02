@@ -26,6 +26,9 @@ git -C "$repo" cat-file -e "$BROKER_COMMIT:src/catalog_tls.rs" || {
   echo 'BROKER_COMMIT must contain native PostgreSQL TLS' >&2; exit 2;
 }
 git -C "$repo" cat-file -e "$BENCH_COMMIT^{commit}" || exit 2
+git -C "$repo" merge-base --is-ancestor "$BENCH_COMMIT" origin/main || {
+  echo 'BENCH_COMMIT must be a main commit containing the merged benchmark' >&2; exit 2;
+}
 location=${LOCATION:-centralus}
 admin=${VM_ADMIN:-kbrbench}
 pg_admin=${PG_ADMIN_USER:-kbradmin}
