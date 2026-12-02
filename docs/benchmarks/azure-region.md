@@ -10,7 +10,7 @@ On December 2 the earlier burst-only code ran against PostgreSQL 17.12 and Azuri
 
 ## Disposable resource request
 
-Use a fresh, exclusively owned resource group in **Central US**. The provision script requests a Linux Standard_D2as_v5 VM (2 vCPU, 8 GiB, 32 GiB Standard SSD OS disk), PostgreSQL 17 Flexible Server on Standard_B2ms (2 vCores, burstable, 32 GiB, HA off) and a Standard GPv2 Hot LRS account. Record SKU or placement changes before comparing results. SSH is restricted to the operator IP; PostgreSQL ingress is restricted to the VM public IP. Kafka and client connections stay on loopback. The 10 GiB fork seed and steady runs can exceed the earlier two-hour and $2 estimate; record actual elapsed time and Azure charges after teardown.
+Use a fresh, exclusively owned resource group in **Central US**. The provision script requests a Linux Standard_D2as_v5 VM (2 vCPU, 8 GiB, 32 GiB Standard SSD OS disk), PostgreSQL 17 Flexible Server on Standard_B2ms (2 vCores, burstable, 32 GiB, HA off) and a Standard GPv2 Hot LRS account. Record SKU or placement changes before comparing results. SSH is restricted to the operator IP; PostgreSQL ingress is restricted to the VM public IP. Kafka and client connections stay on loopback. The 10 GB fork seed and steady runs can exceed the earlier two-hour and $2 estimate; record actual elapsed time and Azure charges after teardown.
 
 The full run writes at least 10 GiB before measuring a fork. Check the subscription budget, regional quota and current prices before starting. The wrapper tears down on success or failure, and the resource group must be deleted within the same operator session. [Azure Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices)
 

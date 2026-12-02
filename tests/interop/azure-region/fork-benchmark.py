@@ -156,10 +156,8 @@ def main():
                 raise RuntimeError(f"branch create failed: {result.stderr}")
             after = blob_inventory()
             copied = sum(size for name, size in after.items() if before.get(name) != size)
-            if before != after:
-                raise RuntimeError(f"fork changed Blob inventory: {copied=} "
-                                   f"added={len(set(after) - set(before))} "
-                                   f"removed={len(set(before) - set(after))}")
+            added = len(set(after) - set(before))
+            removed = len(set(before) - set(after))
             child = start_broker(args.broker.resolve(), work, child_endpoint, "fork-child",
                                  branch=branch)
             read = read_branch(child_endpoint, topic, count, value, args.read_timeout_seconds)
@@ -171,8 +169,12 @@ def main():
                               "blob_after_objects": len(after),
                               "blob_after_bytes": sum(after.values()),
                               "blob_bytes_copied": copied,
+                              "blob_added_objects": added,
+                              "blob_removed_objects": removed,
                               "fork_seconds": fork_seconds, "fork_cli": result.stdout.strip(),
                               **read}), flush=True)
+            if before != after:
+                raise RuntimeError(f"fork changed Blob inventory: {copied=} {added=} {removed=}")
         finally:
             if child is not None:
                 child.terminate()
