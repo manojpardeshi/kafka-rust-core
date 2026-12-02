@@ -22,7 +22,7 @@ The full run writes at least 10 GiB before measuring a fork. Check the subscript
 
 ## Run and retain evidence
 
-On the operator machine, sign Azure CLI into the funded subscription. With Bash, jq, SSH and OpenSSL available, set the following in a checkout containing the pushed benchmark commit. The resource group name must be new and start with `kbr-`. `SSH_SOURCE_IP` is the operator's public IPv4 address without `/32`. Record the exact full SHAs before launching.
+On the operator machine, sign Azure CLI into the funded subscription. With Bash, jq, SSH and OpenSSL available, set the following in a checkout containing the pushed benchmark commit. The resource group name must be new and start with `kbr-`. `SSH_SOURCE_IP` is the operator's public IPv4 address without `/32`. Record the exact full SHAs before launching. If the matching private key is not the public key path without `.pub`, set `SSH_PRIVATE_KEY` as well.
 
 ```bash
 export SUBSCRIPTION=... RG=kbr-region-... SSH_PUBLIC_KEY="$HOME/.ssh/id_ed25519.pub"

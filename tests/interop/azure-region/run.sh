@@ -7,6 +7,12 @@ output=${1:?supply a new evidence directory}
 umask 077
 mkdir "$output"
 azread() { az "$@" --subscription "$SUBSCRIPTION" --only-show-errors -o json; }
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+if [[ -n ${SSH_PRIVATE_KEY:-} ]]; then
+    ssh_opts+=(-i "$SSH_PRIVATE_KEY")
+elif [[ -n ${SSH_PUBLIC_KEY:-} ]]; then
+    ssh_opts+=(-i "${SSH_PUBLIC_KEY%.pub}")
+fi
 
 vm=$(azread vm show -g "$RG" -n "$VM")
 pg=$(azread postgres flexible-server show -g "$RG" -n "$PG_SERVER")
@@ -61,7 +67,7 @@ run_phase() {
     if [[ $phase == user ]]; then container=$USER_CONTAINER; fi
     printf -v command 'bash kbr-benchmark/tests/interop/azure-region/guest.sh %q %q %q %q %q %q %q' \
         "$phase" "$client" "$vm_id" "$region" "$pg_host" "$ACCOUNT" "$container"
-    ssh -o BatchMode=yes "$SSH_HOST" "$command"
+    ssh "${ssh_opts[@]}" "$SSH_HOST" "$command"
 }
 
 status=0

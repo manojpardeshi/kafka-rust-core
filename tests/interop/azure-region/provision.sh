@@ -88,7 +88,7 @@ setting=$(azcli postgres flexible-server parameter show -g "$RG" -s "$pg_server"
 [[ $setting == on ]] || { echo "track_commit_timestamp=$setting" >&2; exit 1; }
 
 ssh_host="$admin@$vm_ip"
-ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new)
+ssh_opts=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -i "${SSH_PRIVATE_KEY:-${SSH_PUBLIC_KEY%.pub}}")
 for i in {1..40}; do
   if ssh "${ssh_opts[@]}" "$ssh_host" true 2>/dev/null; then break; fi
   sleep 15

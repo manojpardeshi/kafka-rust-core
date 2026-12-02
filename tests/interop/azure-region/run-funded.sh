@@ -9,7 +9,12 @@ chmod 600 "$envfile"
 cleanup() {
   status=$?
   trap - EXIT INT TERM
-  if [[ $(az group exists --subscription "$SUBSCRIPTION" --name "$RG" -o tsv) == true ]]; then
+  exists=$(az group exists --subscription "$SUBSCRIPTION" --name "$RG" -o tsv) || {
+    echo "Could not verify resource group $RG during cleanup" >&2
+    status=1
+    exists=unknown
+  }
+  if [[ $exists == true ]]; then
     tests/interop/azure-region/teardown.sh > "$EVIDENCE_DIR/teardown.log" 2>&1 || status=1
   fi
   rm -f "$envfile"
