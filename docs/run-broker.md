@@ -14,6 +14,14 @@ export KAFKA_AZURE_CONTAINER=kafka-slice
 cargo run --locked --bin kafka-broker -- --diskless --listen 127.0.0.1:9092
 ```
 
+For Azure PostgreSQL, use its DNS hostname and connect directly over TLS:
+
+```sh
+export KAFKA_POSTGRES_URL='postgresql://kafka:password@server.postgres.database.azure.com/kafka_slice?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt'
+```
+
+The broker, mirror worker and `kbr` CLI share this connector. `sslmode=require` also negotiates TLS and validates the server certificate and hostname against the operating system trust roots; adding `sslrootcert` selects a specific PEM CA file. `sslmode=verify-full` requires `sslrootcert`. Local `sslmode=disable` remains available for isolated development. Keep the URL and its password out of logs and shell history.
+
 Create diskless topics with 1–4,096 partitions and replication factor one. The partition count is fixed at creation. Stock Java 4.4.0 and librdkafka 2.16 producers are tested with `enable.idempotence=true`, `acks=all` and every Kafka compression type. Consumers can subscribe by topic or use explicit partition assignment. Writes publish a checksummed object reference and the next offset in one PostgreSQL transaction after the object upload. A retry within the last five batches on the same partition for the same producer ID, epoch and sequence range can return its original offset. Restarting the producer application starts a new producer session.
 
 Before upgrading an existing diskless catalog, stop older brokers and CLI processes that use it. The first upgraded process migrates the catalog in a PostgreSQL transaction. It adopts the last released catalog layout once and applies subsequent numbered migrations in order. An existing single-partition log becomes partition 0. Offsets, retry history and blob references are preserved. Branch and topic IDs survive the upgrade.

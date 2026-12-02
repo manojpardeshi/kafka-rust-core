@@ -829,10 +829,12 @@ dependencies = [
  "lz4_flex",
  "object_store",
  "postgres",
+ "postgres_rustls",
  "r2d2",
  "ring",
  "rsasl",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1157,6 +1159,18 @@ dependencies = [
  "fallible-iterator",
  "postgres-protocol",
  "uuid",
+]
+
+[[package]]
+name = "postgres_rustls"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d71385efdda853344f4cfe66c6a67f8b550e6ff7e4c686fefc1d2937823e004a"
+dependencies = [
+ "sha2 0.11.2",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
 ]
 
 [[package]]

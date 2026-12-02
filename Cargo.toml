@@ -40,6 +40,8 @@ futures-util = "0.3"
 object_store = { version = "0.13", default-features = false, features = ["azure"] }
 tokio = { version = "1", features = ["rt", "time"] }
 postgres = { version = "0.19", features = ["with-uuid-1"] }
+postgres_rustls = "0.1.6"
+rustls-native-certs = "0.8"
 sha2 = "0.10"
 subtle = "2"
 url = "2"
