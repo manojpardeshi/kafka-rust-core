@@ -98,8 +98,8 @@ printf -v setup 'set -euo pipefail; git clone https://github.com/manojpardeshi/k
 ssh "${ssh_opts[@]}" "$ssh_host" "bash -lc $(printf %q "$setup")"
 ssh "${ssh_opts[@]}" "$ssh_host" \
   "\"\$HOME/kbr-venv/bin/python\" \"\$HOME/kbr-benchmark/tests/interop/azure-region/identity-check.py\" $(printf '%q ' "$account" "$system_container" "$user_container" "$user_client")"
-printf 'KBR_DB_USER=%q\nKBR_DB_NAME=%q\nKBR_DB_PASSWORD=%q\n' \
-  "$pg_admin" "$database" "$password" |
+printf 'KBR_DB_USER=%q\nKBR_DB_NAME=%q\nKBR_DB_PASSWORD=%q\nKBR_BROKER_COMMIT=%q\nKBR_BENCH_COMMIT=%q\n' \
+  "$pg_admin" "$database" "$password" "$BROKER_COMMIT" "$BENCH_COMMIT" |
   ssh "${ssh_opts[@]}" "$ssh_host" 'umask 077; cat > "$HOME/.kbr-region.env"'
 
 if [[ -n ${PROVISION_ENV_FILE:-} ]]; then

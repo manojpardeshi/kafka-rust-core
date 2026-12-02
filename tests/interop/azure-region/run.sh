@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run on the operator's machine. Azure commands in this script are read-only.
 set -euo pipefail
-: "${SUBSCRIPTION:?}" "${RG:?}" "${VM:?}" "${PG_SERVER:?}" "${ACCOUNT:?}" "${SYSTEM_CONTAINER:?}" "${USER_CONTAINER:?}" "${IDENTITY:?}" "${SSH_HOST:?}"
+: "${SUBSCRIPTION:?}" "${RG:?}" "${VM:?}" "${PG_SERVER:?}" "${ACCOUNT:?}" "${SYSTEM_CONTAINER:?}" "${USER_CONTAINER:?}" "${IDENTITY:?}" "${SSH_HOST:?}" "${BROKER_COMMIT:?}" "${BENCH_COMMIT:?}"
 [[ $SYSTEM_CONTAINER != "$USER_CONTAINER" ]]
 output=${1:?supply a new evidence directory}
 umask 077
@@ -40,6 +40,7 @@ jq -e '.value=="on"' <<< "$parameter" >/dev/null
 
 {
     printf 'utc=%s\n' "$(date -u +%FT%TZ)"
+    printf 'broker_commit=%s benchmark_commit=%s\n' "$BROKER_COMMIT" "$BENCH_COMMIT"
     jq -c '{location,zones,vmSize:.hardwareProfile.vmSize}' <<< "$vm"
     jq -c '{location,availabilityZone,version,sku,storage}' <<< "$pg"
     jq -c '{location,kind,sku,accessTier}' <<< "$store"
@@ -64,7 +65,7 @@ run_phase() {
 }
 
 status=0
-for phase in system user throughput; do
+for phase in system user throughput fork; do
     client=''
     if [[ $phase == user ]]; then client=$user_client; fi
     if run_phase "$phase" "$client" 2>&1 | tee "$output/$phase.log"; then
