@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run on the operator's machine. Azure commands in this script are read-only.
 set -euo pipefail
-: "${SUBSCRIPTION:?}" "${RG:?}" "${VM:?}" "${PG_SERVER:?}" "${ACCOUNT:?}" "${CONTAINER:?}" "${IDENTITY:?}" "${SSH_HOST:?}"
+: "${SUBSCRIPTION:?}" "${RG:?}" "${VM:?}" "${PG_SERVER:?}" "${ACCOUNT:?}" "${SYSTEM_CONTAINER:?}" "${USER_CONTAINER:?}" "${IDENTITY:?}" "${SSH_HOST:?}"
+[[ $SYSTEM_CONTAINER != "$USER_CONTAINER" ]]
 output=${1:?supply a new evidence directory}
 umask 077
 mkdir "$output"
@@ -20,20 +21,29 @@ jq -e --arg cid "$user_client" 'any(.identity.userAssignedIdentities[]; .clientI
 jq -e --arg r "$region" '(.location|ascii_downcase|gsub(" "; ""))==$r and (.version|tostring)=="17"' <<< "$pg" >/dev/null
 store=$(azread storage account show -g "$RG" -n "$ACCOUNT")
 jq -e --arg r "$region" '(.location|ascii_downcase|gsub(" "; ""))==$r' <<< "$store" >/dev/null
-scope="$(jq -er .id <<< "$store")/blobServices/default/containers/$CONTAINER"
-# Confirm a direct container grant for each principal before sending any traffic.
-roles=$(azread role assignment list --scope "$scope")
-for principal in "$system_oid" "$user_oid"; do
+store_id=$(jq -er .id <<< "$store")
+# Check each principal's own direct grant and absence of a cross-container or
+# inherited grant. A broker that ignores the user client ID then fails in user mode.
+for pair in "$system_oid:$SYSTEM_CONTAINER" "$user_oid:$USER_CONTAINER"; do
+    principal=${pair%%:*}; container=${pair#*:}
+    scope="$store_id/blobServices/default/containers/$container"
+    roles=$(azread role assignment list --scope "$scope" --include-inherited)
     jq -e --arg p "$principal" --arg s "$scope" \
        'any(.[]; .principalId==$p and (.scope|ascii_downcase)==($s|ascii_downcase)
             and .roleDefinitionName=="Storage Blob Data Contributor")' <<< "$roles" >/dev/null
+    other=$system_oid
+    if [[ $principal == "$system_oid" ]]; then other=$user_oid; fi
+    jq -e --arg p "$other" 'all(.[]; .principalId!=$p)' <<< "$roles" >/dev/null
 done
+parameter=$(azread postgres flexible-server parameter show -g "$RG" -s "$PG_SERVER" -n track_commit_timestamp)
+jq -e '.value=="on"' <<< "$parameter" >/dev/null
 
 {
     printf 'utc=%s\n' "$(date -u +%FT%TZ)"
     jq -c '{location,zones,vmSize:.hardwareProfile.vmSize}' <<< "$vm"
     jq -c '{location,availabilityZone,version,sku,storage}' <<< "$pg"
     jq -c '{location,kind,sku,accessTier}' <<< "$store"
+    jq -c '{name,value,defaultValue,isConfigPendingRestart}' <<< "$parameter"
 } > "$output/resources.log"
 
 run_phase() {
@@ -46,8 +56,10 @@ run_phase() {
     fi
     printf 'phase=%s checked_utc=%s allowSharedKeyAccess=false identity=%s\n' \
         "$phase" "$(date -u +%FT%TZ)" "${client:-system-assigned}"
+    local container=$SYSTEM_CONTAINER
+    if [[ $phase == user ]]; then container=$USER_CONTAINER; fi
     printf -v command 'bash kbr-benchmark/tests/interop/azure-region/guest.sh %q %q %q %q %q %q %q' \
-        "$phase" "$client" "$vm_id" "$region" "$pg_host" "$ACCOUNT" "$CONTAINER"
+        "$phase" "$client" "$vm_id" "$region" "$pg_host" "$ACCOUNT" "$container"
     ssh -o BatchMode=yes "$SSH_HOST" "$command"
 }
 
