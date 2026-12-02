@@ -206,9 +206,17 @@ def main():
                 cases = [(count, args.rate, args.partitions, args.profile,
                           "steady" if args.rate else "burst") for _ in range(args.repeats)]
             results = []
+            failures = []
             for number, (count, rate, partitions, profile, case) in enumerate(cases, 1):
-                result = measure(endpoint, count, args.record_bytes, partitions=partitions,
-                                 rate=rate, profile=profile)
+                try:
+                    result = measure(endpoint, count, args.record_bytes, partitions=partitions,
+                                     rate=rate, profile=profile)
+                except Exception as exc:
+                    failures.append((number, str(exc)))
+                    print(json.dumps({"run": number, "case": case, "profile": profile,
+                                      "target_records_per_s": rate, "partitions": partitions,
+                                      "error": str(exc)}), flush=True)
+                    continue
                 result["case"] = case
                 print(json.dumps({"run": number, **result}), flush=True)
                 results.append(result)
@@ -226,6 +234,8 @@ def main():
                                   "target_records_per_s": case[2], "runs": len(sample),
                                   "median": {key: statistics.median(r[key] for r in sample)
                                              for key in fields}}), flush=True)
+            if failures:
+                raise RuntimeError(f"{len(failures)} benchmark case(s) failed: {failures}")
         finally:
             broker.terminate()
             broker.wait(10)
