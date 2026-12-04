@@ -30,7 +30,16 @@ The funded run will compare default and tuned producer settings at four steady r
 
 ### 5. Verify release downloads · day 7
 
-The preview already ships static musl binaries for Linux x86-64 and ARM64. GitHub Actions publishes the archives and `SHA256SUMS` to the release. Both binaries passed smoke tests on Ubuntu 22.04, Debian 12, Rocky Linux 9 and Amazon Linux 2023. **Direct RHEL 9 verification remains open.** [Release downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)
+The public `v0.3.0-preview` release has static musl binaries for Linux x86-64 and ARM64. All five public archive digests matched the release manifest on December 2, 2026. The publish job attached both musl archives and updated the manifest. [Public downloads](https://github.com/manojpardeshi/kbr/releases/tag/v0.3.0-preview) · [Publication run](https://github.com/manojpardeshi/kbr/actions/runs/46283029284)
+
+| Tested userspace | ARM64 | x86-64 |
+|---|---|---|
+| Ubuntu 22.04.5 | Passed on native ARM64 | Passed under QEMU user-mode emulation |
+| Debian 12 | Passed on a native GitHub runner | Passed on a native GitHub runner |
+| Red Hat UBI 9.9 | Passed on a native GitHub runner | Passed on a native GitHub runner |
+| Full RHEL 9 installation | Open | Open |
+
+Each pass used the downloaded broker and CLI. The Java client read the shared prefix at offsets 0–41, then read `order-root` and `order-child` at offset 42 before and after the two brokers were killed and restarted. The Ubuntu results use the same archive digests as the December 2 downloads. The Debian and UBI containers ran on Ubuntu-hosted kernels. Full RHEL qualification requires running the lifecycle on a RHEL 9 host or VM. [Four native lifecycle jobs and archive checksums](https://github.com/manojpardeshi/kbr/actions/runs/47024903011) · [Release validation script](.github/ci/validate-preview-download.sh)
 
 **Acceptance.** Download the launch candidate from its public release page and verify its checksums. Produce, fork, read divergent records and restart using the published binaries on Ubuntu 22.04, Debian 12 and RHEL 9. Record the OS and architecture for each run and identify emulated runs. Confirm that the release workflow attached the candidate archives and matching checksum manifest automatically.
 
