@@ -26,7 +26,8 @@ checkpoint=$4
 if [[ $checkpoint != /* ]]; then
   checkpoint="$PWD/$checkpoint"
 fi
+# Use the coordinates declared in pom.xml so Maven can skip plugin-prefix lookup.
 exec mvn -q -B -f "$directory/pom.xml" \
   "-Dinterop.build.directory=${KAFKA_INTEROP_BUILD_DIR:-$directory/target}" \
   "-Dinterop.phase=$1" "-Dinterop.bootstrap=$2" \
-  "-Dinterop.topic=$3" "-Dinterop.checkpoint=$checkpoint" compile exec:exec
+  "-Dinterop.topic=$3" "-Dinterop.checkpoint=$checkpoint" compile org.codehaus.mojo:exec-maven-plugin:exec
